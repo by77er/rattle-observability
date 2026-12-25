@@ -1,0 +1,165 @@
+//! Project a single sampled response into all three signals after the owner hands off its batch.
+
+use otlp::{
+    AnyValue, AnyValue_Value, Exemplar, Exemplar_Value, ExportLogsServiceRequest,
+    ExportMetricsServiceRequest, ExportTraceServiceRequest, Gauge, KeyValue, LogRecord,
+    Metric, Metric_Data, NumberDataPoint, NumberDataPoint_Value, Resource, ResourceLogs,
+    ResourceMetrics, ResourceSpans, ScopeLogs, ScopeMetrics, ScopeSpans, Span, Status,
+};
+use protobuf::message::Message;
+use rattle_queue::{Completion, Route};
+use std::boxed::Box;
+use std::vec::Vec;
+
+#[derive(Drop)]
+pub struct Requests {
+    pub trace: ExportTraceServiceRequest,
+    pub logs: ExportLogsServiceRequest,
+    pub metrics: ExportMetricsServiceRequest,
+}
+
+impl Requests {
+    /// No request strings cross this boundary. Reject an incomplete identity or impossible interval.
+    pub fn from_completion(event: &Completion) -> Option<Requests> {
+        let context = event.context;
+        if context.span_id == 0 || (context.trace_high == 0 && context.trace_low == 0) {
+            return None;
+        }
+        if event.status < 100 || event.status > 599 {
+            return None;
+        }
+        let elapsed_ns = event.elapsed_us.checked_mul(1_000)?;
+        if elapsed_ns >= event.end_unix_nano {
+            return None;
+        }
+
+        let mut trace_id = context.trace_high.to_be_bytes().to_vec();
+        trace_id.extend_from_slice(&context.trace_low.to_be_bytes());
+        let item = Sample {
+            event,
+            start: event.end_unix_nano - elapsed_ns,
+            trace_id,
+            span_id: context.span_id.to_be_bytes().to_vec(),
+            route: match event.route {
+                Route::Root => "/",
+                Route::Fail => "/fail",
+                Route::Stream => "/stream",
+                Route::Other => "other",
+            },
+        };
+        Some(Requests { trace: item.trace(), logs: item.logs(), metrics: item.metrics() })
+    }
+}
+
+fn attribute(key: &str, value: AnyValue_Value) -> KeyValue {
+    let mut item = AnyValue::new();
+    item.value = Some(value);
+    let mut field = KeyValue::new();
+    field.key = key.to_string();
+    field.value = Some(Box::new(item));
+    field
+}
+
+fn resource() -> Resource {
+    let mut source = Resource::new();
+    let service = AnyValue_Value::StringValue("rattle-observability".to_string());
+    source.attributes.push(attribute("service.name", service));
+    source
+}
+
+#[derive(Drop)]
+struct Sample<'a> {
+    event: &'a Completion,
+    start: u64,
+    trace_id: Vec<u8>,
+    span_id: Vec<u8>,
+    route: &'static str,
+}
+
+impl<'a> Sample<'a> {
+    fn attributes(&self) -> Vec<KeyValue> {
+        let mut fields = Vec::new();
+        fields.push(attribute("http.route", AnyValue_Value::StringValue(self.route.to_string())));
+        fields.push(attribute("http.response.status_code", AnyValue_Value::IntValue(self.event.status as i64)));
+        fields
+    }
+
+    fn trace(&self) -> ExportTraceServiceRequest {
+        let mut span = Span::new();
+        span.trace_id = self.trace_id.clone();
+        span.span_id = self.span_id.clone();
+        span.flags = 1; // Sampled.
+        span.kind = 2; // SERVER.
+        span.name = self.route.to_string();
+        span.start_time_unix_nano = self.start;
+        span.end_time_unix_nano = self.event.end_unix_nano;
+        span.attributes = self.attributes();
+        if self.event.status >= 500 {
+            let mut status = Status::new();
+            status.code = 2; // ERROR.
+            span.status = Some(status);
+        }
+
+        let mut scope = ScopeSpans::new();
+        scope.spans.push(span);
+        let mut spans = ResourceSpans::new();
+        spans.resource = Some(resource());
+        spans.scope_spans.push(scope);
+        let mut request = ExportTraceServiceRequest::new();
+        request.resource_spans.push(spans);
+        request
+    }
+
+    fn logs(&self) -> ExportLogsServiceRequest {
+        let mut record = LogRecord::new();
+        record.trace_id = self.trace_id.clone();
+        record.span_id = self.span_id.clone();
+        record.flags = 1;
+        record.time_unix_nano = self.event.end_unix_nano;
+        record.event_name = "http.response.completed".to_string();
+        record.severity_number = if self.event.status >= 500 { 17 } else { 9 }; // ERROR or INFO.
+        record.attributes = self.attributes();
+
+        let mut scope = ScopeLogs::new();
+        scope.log_records.push(record);
+        let mut logs = ResourceLogs::new();
+        logs.resource = Some(resource());
+        logs.scope_logs.push(scope);
+        let mut request = ExportLogsServiceRequest::new();
+        request.resource_logs.push(logs);
+        request
+    }
+
+    /// This is a sampled duration, independent of the complete local response histogram.
+    fn metrics(&self) -> ExportMetricsServiceRequest {
+        // The checked conversion to nanoseconds bounds elapsed_us below i64::MAX.
+        let duration = self.event.elapsed_us as i64;
+        let mut exemplar = Exemplar::new();
+        exemplar.trace_id = self.trace_id.clone();
+        exemplar.span_id = self.span_id.clone();
+        exemplar.time_unix_nano = self.event.end_unix_nano;
+        exemplar.value = Some(Exemplar_Value::AsInt(duration));
+
+        let mut point = NumberDataPoint::new();
+        point.time_unix_nano = self.event.end_unix_nano;
+        point.value = Some(NumberDataPoint_Value::AsInt(duration));
+        point.attributes = self.attributes();
+        point.exemplars.push(exemplar);
+
+        let mut gauge = Gauge::new();
+        gauge.data_points.push(point);
+        let mut metric = Metric::new();
+        metric.name = "rattle.http.sampled.duration".to_string();
+        metric.unit = "us".to_string();
+        metric.data_ = Some(Metric_Data::Gauge(gauge));
+
+        let mut scope = ScopeMetrics::new();
+        scope.metrics.push(metric);
+        let mut metrics = ResourceMetrics::new();
+        metrics.resource = Some(resource());
+        metrics.scope_metrics.push(scope);
+        let mut request = ExportMetricsServiceRequest::new();
+        request.resource_metrics.push(metrics);
+        request
+    }
+}

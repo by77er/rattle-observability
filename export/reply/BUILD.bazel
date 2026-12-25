@@ -1,0 +1,7 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "otlp_reply",
+    visibility = ["//export:__pkg__", "//export/tests:__pkg__"],
+    deps = ["@rattle//library/std"],
+)

@@ -10,7 +10,7 @@ import time
 
 from h2.config import H2Configuration
 from h2.connection import H2Connection
-from h2.events import DataReceived, ResponseReceived, StreamEnded, StreamReset
+from h2.events import DataReceived, ResponseReceived, StreamEnded, StreamReset, TrailersReceived
 from h2.settings import SettingCodes
 
 
@@ -67,13 +67,14 @@ class Client:
             self.h2.update_settings({SettingCodes.INITIAL_WINDOW_SIZE: 0})
         self.headers = {}
         self.data = {}
+        self.trailers = {}
         self.ended = set()
         self.flush()
 
     def flush(self):
         self.connection.sendall(self.h2.data_to_send())
 
-    def request(self, path, method="GET"):
+    def request(self, path, method="GET", *, flush=True):
         stream = self.h2.get_next_available_stream_id()
         self.data[stream] = bytearray()
         self.h2.send_headers(stream, [
@@ -82,25 +83,31 @@ class Client:
             (":authority", HOST),
             (":path", path),
         ], end_stream=True)
-        self.flush()
+        if flush:
+            self.flush()
         return stream
+
+    def receive(self):
+        data = self.connection.recv(65536)
+        if not data:
+            raise EOFError("unexpected connection close")
+        for event in self.h2.receive_data(data):
+            if isinstance(event, ResponseReceived):
+                self.headers[event.stream_id] = dict(event.headers)
+            elif isinstance(event, DataReceived):
+                self.data[event.stream_id].extend(event.data)
+                self.h2.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
+            elif isinstance(event, TrailersReceived):
+                self.trailers[event.stream_id] = dict(event.headers)
+            elif isinstance(event, StreamEnded):
+                self.ended.add(event.stream_id)
+            elif isinstance(event, StreamReset):
+                raise RuntimeError(f"unexpected stream reset {event}")
+        self.flush()
 
     def wait(self, stream, status=200):
         while stream not in self.ended:
-            data = self.connection.recv(65536)
-            if not data:
-                raise EOFError("unexpected connection close")
-            for event in self.h2.receive_data(data):
-                if isinstance(event, ResponseReceived):
-                    self.headers[event.stream_id] = dict(event.headers)
-                elif isinstance(event, DataReceived):
-                    self.data[event.stream_id].extend(event.data)
-                    self.h2.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
-                elif isinstance(event, StreamEnded):
-                    self.ended.add(event.stream_id)
-                elif isinstance(event, StreamReset):
-                    raise RuntimeError(f"unexpected stream reset {event}")
-            self.flush()
+            self.receive()
         assert self.headers[stream][":status"] == str(status), self.headers[stream]
         return bytes(self.data[stream])
 

@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "rattle_export",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//export/reply:otlp_reply",
+        "//otlp",
+        "//queue:rattle_queue",
+        "@rattle//library/std",
+        "@rattle_grpc//protobuf",
+        "@rattle_grpc//server:rattle_grpc",
+        "@rattle_service//service:rattle_service",
+    ],
+)

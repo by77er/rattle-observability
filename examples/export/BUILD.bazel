@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "export",
+    proved = False,
+    tags = ["manual"],
+    deps = [
+        "//export:rattle_export",
+        "//export/transport:export_transport",
+        "//otlp",
+        "//tests/otlp/requests:otlp_requests",
+        "@rattle//library/std",
+        "@rattle_async//runtime:rattle_async",
+        "@rattle_grpc//server:rattle_grpc",
+        "@rattle_h2//server:rattle_h2",
+        "@rattle_service//service:rattle_service",
+    ],
+)

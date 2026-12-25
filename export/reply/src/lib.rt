@@ -1,0 +1,36 @@
+//! Interpret an OTLP partial_success without retaining untrusted text.
+
+#![targets("x86_64-linux")]
+#![total]
+
+#[derive(Drop)]
+pub enum Reply {
+    Accepted,
+    Warning,
+    Partial(u64),
+    Invalid,
+}
+
+/// Rejection counts refer to spans, log records or data points in this request.
+/// A warning with no rejected items is successful. Never retry a partial success.
+pub fn classify(offered: u64, rejected: i64, warning: bool) -> Reply
+    ensures negative { rejected <ℤ pos 0 → result ≡ types.Invalid }
+    ensures excessive { pos offered <ℤ rejected → result ≡ types.Invalid }
+    ensures empty { rejected ≡ pos 0 → result ≡ cond warning types.Warning types.Accepted }
+    ensures partial {
+        (n : ℕ) → rejected ≡ pos n → 0 < n → n ≤ offered → result ≡ types.Partial n
+    }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    if rejected < 0 || rejected as u64 > offered {
+        return Reply::Invalid;
+    }
+    if rejected > 0 {
+        return Reply::Partial(rejected as u64);
+    }
+    if warning {
+        Reply::Warning
+    } else {
+        Reply::Accepted
+    }
+}

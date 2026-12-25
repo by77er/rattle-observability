@@ -1,0 +1,126 @@
+//! Exercise the message builder, local request budget and reply classifier without a peer.
+
+#![targets("x86_64-linux")]
+
+use otlp::{ExportLogsServiceRequest, ExportMetricsServiceRequest, ExportTraceServiceRequest, Metric_Data};
+use otlp_reply::{Reply, classify};
+use protobuf::message::Message;
+use rattle_async::Runtime;
+use rattle_export::{Exporter, MAX_REQUEST_BYTES, Outcome, Requests};
+use rattle_grpc::client::Channel;
+use rattle_h2::{Transport, client};
+use rattle_queue::{Completion, Context, Route};
+use rattle_service::Clock;
+use std::future::{Future, ready};
+use std::io;
+use std::task::{Context as Task, Poll};
+use std::time::Duration;
+
+fn replies() {
+    assert!(matches!(classify(0, 0, false), Reply::Accepted));
+    assert!(matches!(classify(1, 0, true), Reply::Warning));
+    assert!(matches!(classify(4, 3, false), Reply::Partial(3)));
+    assert!(matches!(classify(1, 1, true), Reply::Partial(1)));
+    assert!(matches!(classify(1, 2, true), Reply::Invalid));
+    assert!(matches!(classify(0, -1, false), Reply::Invalid));
+    assert!(matches!(classify(0, i64::MIN, true), Reply::Invalid));
+    assert!(matches!(classify(u64::MAX, i64::MAX, true), Reply::Partial(_)));
+}
+
+fn mapping() {
+    let mut event = Completion {
+        context: Context::new(1, 2, 3).unwrap(),
+        status: 503,
+        route: Route::Stream,
+        elapsed_us: 7,
+        end_unix_nano: 17_000,
+    };
+    let requests = Requests::from_completion(&event).unwrap();
+    let span = &requests.trace.resource_spans[0].scope_spans[0].spans[0];
+    let log = &requests.logs.resource_logs[0].scope_logs[0].log_records[0];
+    let metric = &requests.metrics.resource_metrics[0].scope_metrics[0].metrics[0];
+    assert!(span.name == "/stream");
+    assert!(span.start_time_unix_nano == 10_000);
+    assert!(span.end_time_unix_nano == log.time_unix_nano);
+    assert!(span.trace_id.len() == 16 && span.trace_id[7] == 1 && span.trace_id[15] == 2);
+    assert!(span.span_id.len() == 8 && span.span_id[7] == 3);
+    assert!(log.trace_id == span.trace_id && log.span_id == span.span_id);
+    assert!(log.severity_number == 17);
+    let Some(Metric_Data::Gauge(gauge)) = &metric.data_ else {
+        panic!("expected one sampled duration");
+    };
+    let point = &gauge.data_points[0];
+    assert!(point.attributes.len() == 2);
+    assert!(point.time_unix_nano == log.time_unix_nano);
+    assert!(point.exemplars[0].trace_id == log.trace_id);
+    assert!(point.exemplars[0].span_id == log.span_id);
+
+    event.status = 600;
+    assert!(Requests::from_completion(&event).is_none());
+    event.status = 99;
+    assert!(Requests::from_completion(&event).is_none());
+    event.status = 204;
+    event.end_unix_nano = 7_000;
+    assert!(Requests::from_completion(&event).is_none());
+    event.end_unix_nano = 7_001;
+    assert!(Requests::from_completion(&event).is_some());
+    event.elapsed_us = u64::MAX;
+    assert!(Requests::from_completion(&event).is_none());
+}
+
+/// The connection is never run. The immediate alarm prevents an accidental RPC hanging the test.
+#[derive(Drop, Clone)]
+struct Offline;
+
+impl Clock for Offline {
+    fn sleep(&self, _duration: Duration) -> impl Future<Output = ()> + Drop + Send {
+        ready(())
+    }
+}
+
+impl Transport for Offline {
+    fn poll_read(&mut self, _context: &mut Task<'_>, _buffer: &mut [u8]) -> Poll<io::Result<usize>> {
+        panic!("unexpected transport read")
+    }
+
+    fn poll_write(&mut self, _context: &mut Task<'_>, _bytes: &[u8]) -> Poll<io::Result<usize>> {
+        panic!("unexpected transport write")
+    }
+
+    fn poll_flush(&mut self, _context: &mut Task<'_>) -> Poll<io::Result<()>> {
+        panic!("unexpected transport flush")
+    }
+
+    fn poll_close(&mut self, _context: &mut Task<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn request_limits() {
+    let (client, _connection) = client::connect(Offline);
+    let channel = Channel::new(client, Offline, "localhost".to_string());
+    let exporter = Exporter::new(channel, Duration::from_millis(1));
+    let mut trace = ExportTraceServiceRequest::new();
+    let mut logs = ExportLogsServiceRequest::new();
+    let mut metrics = ExportMetricsServiceRequest::new();
+
+    // Only the length of the unknown field bytes matters before admission.
+    let too_many = MAX_REQUEST_BYTES as usize + 1;
+    trace.unknown_fields.resize(too_many, 0);
+    logs.unknown_fields.resize(too_many, 0);
+    metrics.unknown_fields.resize(too_many, 0);
+    assert!(matches!(exporter.trace(&trace).await, Outcome::TooLarge));
+    assert!(matches!(exporter.logs(&logs).await, Outcome::TooLarge));
+    assert!(matches!(exporter.metrics(&metrics).await, Outcome::TooLarge));
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    replies();
+    mapping();
+    let runtime = Runtime::new(1).unwrap();
+    assert!(runtime.run(request_limits()).is_ok());
+}

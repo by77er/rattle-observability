@@ -1,0 +1,45 @@
+//! Loopback TCP and timer adapters for the Rattle async runtime.
+
+use rattle_async::Handle;
+use rattle_async::net::TcpStream;
+use rattle_h2::Transport;
+use std::future::Future;
+use std::io;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+#[derive(Clone, Drop)]
+pub struct Clock(pub Handle);
+
+impl rattle_service::Clock for Clock {
+    #[partial]
+    #[unconfined]
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Drop + Send {
+        self.0.sleep(duration)
+    }
+}
+
+#[derive(Drop)]
+pub struct Socket(pub TcpStream);
+
+impl Transport for Socket {
+    #[partial]
+    #[unconfined]
+    fn poll_read(&mut self, context: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<usize>> {
+        self.0.poll_read(context, buffer)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn poll_write(&mut self, context: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        self.0.poll_write(context, bytes)
+    }
+
+    fn poll_flush(&mut self, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(&mut self, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}

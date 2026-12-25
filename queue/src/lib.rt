@@ -1,0 +1,153 @@
+//! One owner's sampled HTTP completions. One event supplies both a span and a log.
+//! The owner drains the batch before it hands any work to a formatter or exporter.
+
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from native.List use get_elem? };
+
+pub const CAPACITY: usize = 32;
+
+#[derive(Drop, Clone, Copy)]
+pub struct Context {
+    pub trace_high: u64,
+    pub trace_low: u64,
+    pub span_id: u64,
+    ghost trace: { 0 < trace_high + trace_low },
+    ghost span: { 0 < span_id },
+}
+
+impl Context {
+    /// Accept either nonzero half of the trace ID. A span ID must also be nonzero.
+    pub fn new(trace_high: u64, trace_low: u64, span_id: u64) -> Option<Context>
+        ensures invalid { trace_high + trace_low ≡ 0 ⊎ span_id ≡ 0 → result ≡ None }
+        ensures valid {
+            0 < trace_high + trace_low → 0 < span_id →
+                result ≡ Some (record { trace_high = trace_high; trace_low = trace_low; span_id = span_id })
+        }
+        spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+    {
+        if span_id == 0 || (trace_high == 0 && trace_low == 0) {
+            return None;
+        }
+        Some(Context { trace_high, trace_low, span_id })
+    }
+}
+
+/// Only fixed route names can cross the capture boundary.
+#[derive(Drop, Clone, Copy)]
+pub enum Route {
+    Root,
+    Fail,
+    Stream,
+    Other,
+}
+
+#[derive(Drop, Clone, Copy)]
+pub struct Completion {
+    pub context: Context,
+    pub route: Route,
+    pub status: u16,
+    pub elapsed_us: u64,
+    pub end_unix_nano: u64,
+}
+
+/// An owned snapshot. Only the prefix before `len` belongs to the consumer.
+#[derive(Drop)]
+pub struct Batch {
+    slots: [Option<Completion>; CAPACITY],
+    used: usize,
+    ghost bounded: { used ≤ types.CAPACITY },
+}
+
+impl Batch {
+    fn empty() -> Batch
+        ensures { result.used ≡ 0 }
+        spec { λ run. limited_to (λ _. no_effects) this-clauses run }
+    {
+        Batch { slots: [None; CAPACITY], used: 0 }
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ self.now.used }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+    {
+        self.used
+    }
+
+    /// Read in capture order, starting at zero.
+    pub fn get(&self, index: usize) -> Option<Completion>
+        ensures inside { index < self.now.used → get_elem? self.now.slots index ≡ Some result }
+        ensures outside { self.now.used ≤ index → result ≡ None }
+        spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+    {
+        if index < self.used {
+            self.slots[index]
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct Queue {
+    pending: Batch,
+    pub dropped: u64,
+}
+
+impl Queue {
+    pub fn new() -> Queue
+        ensures { (result.pending.used ≡ 0) × (result.dropped ≡ 0) }
+        spec { λ run. limited_to (λ _. no_effects) this-clauses run }
+    {
+        Queue { pending: Batch::empty(), dropped: 0 }
+    }
+
+    /// How many details the next drain will return.
+    pub fn len(&self) -> usize
+        ensures { result ≡ self.now.pending.used }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+    {
+        self.pending.used
+    }
+
+    /// Append a sampled completion. A full batch keeps all earlier events.
+    pub fn push(&mut self, event: Completion) -> bool
+        ensures accepted {
+            self.old.pending.used < types.CAPACITY →
+                (result ≡ true)
+                    × (self.new.dropped ≡ self.old.dropped)
+                    × (self.new.pending.used ≡ self.old.pending.used + 1)
+                    × (take self.new.pending.used self.new.pending.slots
+                        ≡ take self.old.pending.used self.old.pending.slots ++ [ Some event ])
+        }
+        ensures full {
+            self.old.pending.used ≡ types.CAPACITY →
+                (result ≡ false)
+                    × (self.new.pending ≡ self.old.pending)
+                    × (self.new.dropped ≡ min (2 ^ 64 - 1) (self.old.dropped + 1))
+        }
+        spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+    {
+        let next = self.pending.used;
+        if next == CAPACITY {
+            if self.dropped < u64::MAX {
+                self.dropped += 1;
+            }
+            return false;
+        }
+        self.pending.slots[next] = Some(event);
+        self.pending.used += 1;
+        true
+    }
+
+    /// Transfer the entire pending batch. The cumulative loss count stays with the owner.
+    pub fn drain(&mut self) -> Batch
+        ensures { result ≡ self.old.pending }
+        ensures empty { self.new.pending.used ≡ 0 }
+        ensures losses { self.new.dropped ≡ self.old.dropped }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+    {
+        std::mem::replace(&mut self.pending, Batch::empty())
+    }
+}

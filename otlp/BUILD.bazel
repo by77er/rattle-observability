@@ -14,5 +14,5 @@ rattle_proto_library(
         "@otel_proto//:opentelemetry/proto/collector/trace/v1/trace_service.proto",
     ],
     tags = ["manual"],
-    visibility = ["//tests/otlp:__pkg__"],
+    visibility = ["//visibility:public"],
 )

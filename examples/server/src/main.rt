@@ -2,14 +2,19 @@
 
 #![targets("x86_64-linux")]
 
+mod publish;
 mod socket;
+
+use export_transport::Socket;
+use publish::Outbox;
+use rattle_queue::Route;
 
 use rattle_async::net::TcpStream;
 use rattle_async::{Handle, Runtime};
 use rattle_h2::{Field, Patience, Request, Reset, Response, Server};
 use rattle_observability::{Responses, Stream};
 use rattle_prometheus::{CONTENT_TYPE, Snapshot};
-use socket::{Socket, Ticks};
+use socket::Ticks;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,6 +26,7 @@ use std::{env, io, println};
 struct State {
     enabled: bool,
     counts: Mutex<Responses>,
+    outbox: Option<Arc<Outbox>>,
     connections: AtomicUsize,
     missed: AtomicUsize,
 }
@@ -48,38 +54,121 @@ fn route(request: &Request) -> u16 {
     }
 }
 
-/// Bodyless responses end at send_empty. Success here means local acceptance of END_STREAM.
+/// A pending reply is a reset unless the HTTP/2 writer accepts its final frame.
+/// Moving the guard into a task covers cancellation before the first poll too.
+struct Pending {
+    state: Arc<State>,
+    began: Instant,
+    route: Route,
+    status: Option<u16>,
+}
+
+impl Pending {
+    #[partial]
+    #[unconfined]
+    fn begin(state: &Arc<State>, request: &Request) -> Option<Pending> {
+        if !state.enabled {
+            return None;
+        }
+        let Ok(began) = Instant::try_now() else {
+            state.missed.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        let route = match request.get(b":path") {
+            Some(b"/") => Route::Root,
+            Some(b"/fail") => Route::Fail,
+            Some(b"/stream") => Route::Stream,
+            _ => Route::Other,
+        };
+        Some(Pending { state: state.clone(), began, route, status: None })
+    }
+
+    /// Consume the guard after the writer returns. A dropped future skips this step.
+    #[partial]
+    #[unconfined]
+    fn settle(pending: Option<Pending>, status: u16, result: Result<(), Reset>) {
+        if let Some(mut guard) = pending {
+            if result.is_ok() {
+                guard.status = Some(status);
+            }
+        }
+    }
+}
+
+impl Drop for Pending {
+    #[partial]
+    #[unconfined]
+    fn drop(&mut self) {
+        let Ok(end) = Instant::try_now() else {
+            self.state.missed.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let elapsed = end.duration_since(self.began).as_micros().min(u64::MAX as u128) as u64;
+        let Ok(mut counts) = self.state.counts.try_lock() else {
+            self.state.missed.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let stream = Stream::begin();
+        match self.status {
+            Some(status) => {
+                counts.finish(stream, status, elapsed);
+                drop(counts);
+                if let Some(outbox) = &self.state.outbox {
+                    outbox.record(self.route, status, elapsed, end);
+                }
+            }
+            None => counts.reset(stream, elapsed),
+        }
+    }
+}
+
+/// A small streaming response. Either write can wait for flow control.
 #[partial]
 #[unconfined]
-fn respond(state: &State, request: Request, response: Response) {
-    let began = if state.enabled { Some(Instant::now()) } else { None };
-    let status = route(&request);
-    let result = response.send_empty(&[field(b":status", status.to_string().as_bytes())]);
-    let Some(began) = began else {
-        return;
-    };
-    let elapsed = began.elapsed().as_micros().min(u64::MAX as u128) as u64;
+async fn stream(response: Response) -> Result<(), Reset> {
+    let headers = [field(b":status", b"200"), field(b"content-type", b"text/plain")];
+    let mut body = response.send(&headers)?;
+    body.send(b"first\n").await?;
+    body.send(b"last\n").await?;
+    body.end_with(&[field(b"x-end", b"complete")])
+}
 
-    let Ok(mut counts) = state.counts.try_lock() else {
-        state.missed.fetch_add(1, Ordering::Relaxed);
-        return;
-    };
-    let stream = Stream::begin();
-    match result {
-        Ok(()) => {
-            counts.finish(stream, status, elapsed);
+#[partial]
+#[unconfined]
+async fn stream_task(response: Response, pending: Option<Pending>) {
+    let result = stream(response).await;
+    Pending::settle(pending, 200, result);
+}
+
+#[partial]
+#[unconfined]
+fn respond(handle: &Handle, state: &Arc<State>, request: Request, response: Response) {
+    let pending = Pending::begin(state, &request);
+    match request.get(b":path") {
+        Some(b"/stream") => {
+            let _task = handle.spawn(stream_task(response, pending));
         }
-        Err(_) => counts.reset(stream, elapsed),
+        _ => {
+            let status = route(&request);
+            let result = response.send_empty(&[field(b":status", status.to_string().as_bytes())]);
+            Pending::settle(pending, status, result);
+        }
     }
 }
 
 #[partial]
 #[unconfined]
-async fn scrape(response: Response, snapshot: Snapshot, missed: usize) -> Result<(), Reset> {
+async fn scrape(response: Response, snapshot: Snapshot, missed: usize, skipped: usize, failed: usize) -> Result<(), Reset> {
     let mut bytes = snapshot.encode();
     bytes.extend_from_slice(b"# HELP rattle_http_missed_total Observations skipped during contention.\n");
     bytes.extend_from_slice(b"# TYPE rattle_http_missed_total counter\n");
     bytes.extend_from_slice(std::format!("rattle_http_missed_total {missed}\n").as_bytes());
+    bytes.extend_from_slice(b"# HELP rattle_export_skipped_total Completions omitted before export.\n");
+    bytes.extend_from_slice(b"# TYPE rattle_export_skipped_total counter\n");
+    bytes.extend_from_slice(std::format!("rattle_export_skipped_total {skipped}\n").as_bytes());
+    bytes.extend_from_slice(b"# HELP rattle_export_failed_total Completions without all three acknowledgments.\n");
+    bytes.extend_from_slice(b"# TYPE rattle_export_failed_total counter\n");
+    bytes.extend_from_slice(std::format!("rattle_export_failed_total {failed}\n").as_bytes());
     let fields = [
         field(b":status", b"200"),
         field(b"content-type", CONTENT_TYPE),
@@ -103,7 +192,11 @@ fn metrics(handle: &Handle, state: &State, request: Request, response: Response)
         Snapshot::capture(&counts)
     };
     let missed = state.missed.load(Ordering::Relaxed);
-    let _task = handle.spawn(scrape(response, snapshot, missed));
+    let (skipped, failed) = match &state.outbox {
+        Some(outbox) => (outbox.skipped.load(Ordering::Relaxed), outbox.failed.load(Ordering::Relaxed)),
+        None => (0, 0),
+    };
+    let _task = handle.spawn(scrape(response, snapshot, missed, skipped, failed));
 }
 
 #[partial]
@@ -118,16 +211,21 @@ async fn talk(handle: Handle, stream: TcpStream, connection: Connection) {
     while let Some(Ok((request, _body, response))) = server.accept().await {
         match request.get(b":path") {
             Some(b"/metrics") => metrics(&handle, &connection.0, request, response),
-            _ => respond(&connection.0, request, response),
+            _ => respond(&handle, &connection.0, request, response),
         }
     }
 }
 
 #[partial]
 #[unconfined]
-async fn serve(handle: Handle, port: u16, enabled: bool) -> io::Result<()> {
+async fn serve(handle: Handle, port: u16, enabled: bool, collector: Option<u16>) -> io::Result<()> {
     let mut listener = handle.listen(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?;
+    let outbox = match collector {
+        Some(port) => Some(Outbox::start(handle.clone(), port)),
+        None => None,
+    };
     let state = Arc::new(State {
+        outbox,
         enabled,
         counts: Mutex::new(Responses::new()),
         connections: AtomicUsize::new(0),
@@ -150,17 +248,33 @@ fn main() {
         Some(value) => value.parse::<u16>().expect("expected a port number"),
         None => 9464,
     };
-    let enabled = match args.next() {
-        None => true,
-        Some(option) if option.as_str() == "--disabled" => false,
+    let (enabled, collector) = match args.next() {
+        None => (true, None),
+        Some(option) if option.as_str() == "--disabled" => (false, None),
+        Some(option) if option.as_str() == "--collector" => {
+            let Some(value) = args.next() else {
+                println!("expected a loopback Collector port");
+                return;
+            };
+            let destination = value.parse::<u16>().expect("expected a port number");
+            if destination == 0 || destination == port {
+                println!("choose a distinct, nonzero Collector port");
+                return;
+            }
+            (true, Some(destination))
+        }
         _ => {
-            println!("usage: server [PORT [--disabled]]");
+            println!("usage: server [PORT [--disabled | --collector PORT]]");
             return;
         }
     };
+    if args.next().is_some() {
+        println!("unexpected argument");
+        return;
+    }
     let runtime = Runtime::new(1).expect("cannot start the runtime");
     let handle = runtime.handle().clone();
-    if let Ok(Err(error)) = runtime.run(serve(handle, port, enabled)) {
+    if let Ok(Err(error)) = runtime.run(serve(handle, port, enabled, collector)) {
         println!("{error}");
     }
 }

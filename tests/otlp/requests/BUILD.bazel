@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "otlp_requests",
+    tags = ["manual"],
+    visibility = [
+        "//examples/export:__pkg__",
+        "//tests/otlp:__pkg__",
+    ],
+    deps = [
+        "//otlp",
+        "@rattle//library/std",
+        "@rattle_grpc//protobuf",
+    ],
+)

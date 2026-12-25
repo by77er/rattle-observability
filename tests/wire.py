@@ -23,6 +23,15 @@ def main():
     logs = request("logs", ExportLogsServiceRequest)
     metrics = request("metrics", ExportMetricsServiceRequest)
 
+    check_signals(traces, logs, metrics)
+    print("Python decoded the Rattle OTLP log, span and metric with a matching exemplar")
+
+
+def check_signals(traces, logs, metrics):
+    assert len(traces.resource_spans) == len(logs.resource_logs) == len(metrics.resource_metrics) == 1
+    assert len(traces.resource_spans[0].scope_spans) == 1
+    assert len(logs.resource_logs[0].scope_logs) == 1
+    assert len(metrics.resource_metrics[0].scope_metrics) == 1
     span, = traces.resource_spans[0].scope_spans[0].spans
     record, = logs.resource_logs[0].scope_logs[0].log_records
     metric, = metrics.resource_metrics[0].scope_metrics[0].metrics
@@ -44,7 +53,6 @@ def main():
     assert not point.attributes
     assert span.trace_id == record.trace_id == exemplar.trace_id == b"0123456789abcdef"
     assert span.span_id == record.span_id == exemplar.span_id == b"abcdefgh"
-    print("Python decoded the Rattle OTLP log, span and metric with a matching exemplar")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,4 @@
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use written_next
+
+pub ruleset default_tactic = (with_elements, written_next)

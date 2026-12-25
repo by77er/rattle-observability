@@ -1,0 +1,83 @@
+//! Exercise admission and loss with an earlier drain still held by the consumer.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use rattle_queue::{Batch, CAPACITY, Completion, Context, Queue, Route};
+
+fn identities() {
+    assert!(Context::new(0, 0, 1).is_none());
+    assert!(Context::new(1, 2, 0).is_none());
+    assert!(Context::new(1, 0, 1).is_some());
+    assert!(Context::new(0, 1, 1).is_some());
+    let largest = Context::new(u64::MAX, u64::MAX, u64::MAX).unwrap();
+    assert!(largest.trace_high == u64::MAX);
+    assert!(largest.trace_low == u64::MAX);
+    assert!(largest.span_id == u64::MAX);
+}
+
+fn event(index: usize) -> Completion {
+    let sequence = index as u64;
+    Completion {
+        context: Context::new(12, sequence, 1 + sequence).unwrap(),
+        route: Route::Stream,
+        status: 503,
+        elapsed_us: sequence,
+        end_unix_nano: 1_700_000_000_000_000_000,
+    }
+}
+
+fn check(batch: &Batch, count: usize, start: usize) {
+    assert!(batch.len() == count);
+    for index in 0..count {
+        let item = batch.get(index).unwrap();
+        let sequence = (start + index) as u64;
+        assert!(item.context.trace_high == 12);
+        assert!(item.context.trace_low == sequence);
+        assert!(item.context.span_id == sequence + 1);
+        assert!(matches!(item.route, Route::Stream));
+        assert!(item.status == 503);
+        assert!(item.elapsed_us == sequence);
+        assert!(item.end_unix_nano == 1_700_000_000_000_000_000);
+    }
+    assert!(batch.get(count).is_none());
+    assert!(batch.get(usize::MAX).is_none());
+}
+
+fn main() {
+    identities();
+    let mut queue = Queue::new();
+    check(&queue.drain(), 0, 0);
+
+    for index in 0..CAPACITY {
+        assert!(queue.push(event(index)));
+    }
+    assert!(queue.len() == CAPACITY);
+    assert!(queue.dropped == 0);
+    assert!(!queue.push(event(CAPACITY)));
+    assert!(!queue.push(event(CAPACITY + 1)));
+    assert!(queue.dropped == 2);
+
+    let first = queue.drain();
+    assert!(queue.len() == 0);
+    assert!(queue.dropped == 2);
+    assert!(queue.push(event(100)));
+    assert!(queue.push(event(101)));
+    check(&queue.drain(), 2, 100);
+    check(&queue.drain(), 0, 0);
+    check(&first, CAPACITY, 0);
+    assert!(queue.dropped == 2);
+
+    // Fill the batch again and cross the loss counter's last increment.
+    for index in 0..CAPACITY {
+        assert!(queue.push(event(index)));
+    }
+    queue.dropped = u64::MAX - 1;
+    assert!(!queue.push(event(200)));
+    assert!(!queue.push(event(201)));
+    assert!(queue.dropped == u64::MAX);
+    check(&queue.drain(), CAPACITY, 0);
+    assert!(queue.push(event(202)));
+    check(&queue.drain(), 1, 202);
+    assert!(queue.dropped == u64::MAX);
+}

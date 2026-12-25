@@ -1,0 +1,183 @@
+//! Optional loopback exporter. The stream owner only copies a fixed-size completion.
+//! The background task supplies fresh IDs and owns all network and encoding work.
+
+use export_transport::{Clock, Socket};
+use rattle_async::Handle;
+use rattle_export::{Exporter, Outcome, Reply, Requests};
+use rattle_grpc::client::Channel;
+use rattle_h2::client;
+use rattle_queue::{Batch, CAPACITY, Completion, Context, Queue, Route};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::os::linux::getrandom;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+#[derive(Drop)]
+struct Buffer {
+    queue: Queue,
+    ids: [Option<Context>; CAPACITY],
+    used: usize,
+}
+
+/// One buffer for captures, at most one batch being sent.
+#[derive(Drop)]
+pub(crate) struct Outbox {
+    buffer: Mutex<Buffer>,
+    anchor: Option<(Instant, u64)>,
+    pub(crate) skipped: AtomicUsize,
+    pub(crate) failed: AtomicUsize,
+}
+
+#[partial]
+#[unconfined]
+fn random_word() -> Option<u64> {
+    let mut bytes = [0u8; 8];
+    // GRND_NONBLOCK. A missing context will cost one detail record.
+    if getrandom(&mut bytes, 1) != 8 {
+        return None;
+    }
+    Some(u64::from_be_bytes(bytes))
+}
+
+#[partial]
+#[unconfined]
+fn fresh_ids() -> [Option<Context>; CAPACITY] {
+    let mut ids = [None; CAPACITY];
+    for slot in &mut ids {
+        if let (Some(high), Some(low), Some(span)) = (random_word(), random_word(), random_word()) {
+            *slot = Context::new(high, low, span);
+        }
+    }
+    ids
+}
+
+#[partial]
+#[unconfined]
+fn anchor() -> Option<(Instant, u64)> {
+    let now = Instant::try_now().ok()?;
+    let nanos = UNIX_EPOCH.try_elapsed().ok()?.as_nanos();
+    if nanos > u64::MAX as u128 {
+        return None;
+    }
+    Some((now, nanos as u64))
+}
+
+impl Outbox {
+    #[partial]
+    #[unconfined]
+    pub(crate) fn start(handle: Handle, port: u16) -> Arc<Outbox> {
+        let buffer = Buffer { queue: Queue::new(), ids: fresh_ids(), used: 0 };
+        let outbox = Arc::new(Outbox {
+            buffer: Mutex::new(buffer),
+            anchor: anchor(),
+            skipped: AtomicUsize::new(0),
+            failed: AtomicUsize::new(0),
+        });
+        let _worker = handle.spawn(publish(handle.clone(), port, outbox.clone()));
+        outbox
+    }
+
+    #[partial]
+    #[unconfined]
+    pub(crate) fn record(&self, route: Route, status: u16, elapsed_us: u64, end: Instant) {
+        if !self.offer(route, status, elapsed_us, end) {
+            self.skipped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn offer(&self, route: Route, status: u16, elapsed_us: u64, end: Instant) -> bool {
+        let Some((start, epoch)) = self.anchor else {
+            return false;
+        };
+        let timestamp = epoch as u128 + end.duration_since(start).as_nanos();
+        if timestamp > u64::MAX as u128 {
+            return false;
+        }
+        let Ok(mut buffer) = self.buffer.try_lock() else {
+            return false;
+        };
+        let index = buffer.used;
+        if index >= CAPACITY {
+            return false;
+        }
+        buffer.used += 1;
+        let Some(context) = buffer.ids[index] else {
+            return false;
+        };
+        let event = Completion { context, route, status, elapsed_us, end_unix_nano: timestamp as u64 };
+        buffer.queue.push(event)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn take_batch(&self) -> Option<Batch> {
+        if self.buffer.try_lock().ok()?.used == 0 {
+            return None;
+        }
+        let ids = fresh_ids();
+        let mut buffer = self.buffer.try_lock().ok()?;
+        buffer.ids = ids;
+        buffer.used = 0;
+        Some(buffer.queue.drain())
+    }
+}
+
+fn accepted(outcome: Outcome) -> bool {
+    matches!(outcome, Outcome::Answer(Reply::Accepted) | Outcome::Answer(Reply::Warning))
+}
+
+#[partial]
+#[unconfined]
+async fn send(exporter: &Exporter<Clock>, event: Completion) -> bool {
+    let Some(requests) = Requests::from_completion(&event) else {
+        return false;
+    };
+    let trace = accepted(exporter.trace(&requests.trace).await);
+    let logs = accepted(exporter.logs(&requests.logs).await);
+    let metrics = accepted(exporter.metrics(&requests.metrics).await);
+    trace && logs && metrics
+}
+
+/// Use one reusable connection per batch. Every event is attempted at most once.
+#[partial]
+#[unconfined]
+async fn deliver(handle: &Handle, port: u16, batch: Batch) -> usize {
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let timeout = Duration::from_millis(500);
+    let Ok(Ok(stream)) = handle.timeout(timeout, handle.connect(address)).await else {
+        return batch.len();
+    };
+
+    let (requests, connection) = client::connect(Socket(stream));
+    let driver = handle.spawn(connection.run());
+    let channel = Channel::new(requests, Clock(handle.clone()), std::format!("127.0.0.1:{port}"));
+    let exporter = Exporter::new(channel, timeout);
+
+    let mut failed = 0;
+    for index in 0..batch.len() {
+        if let Some(event) = batch.get(index) {
+            if !send(&exporter, event).await {
+                failed += 1;
+            }
+        }
+    }
+    driver.cancel();
+    failed
+}
+
+#[partial]
+#[unconfined]
+async fn publish(handle: Handle, port: u16, outbox: Arc<Outbox>) {
+    loop {
+        handle.sleep(Duration::from_millis(100)).await;
+        if let Some(batch) = outbox.take_batch() {
+            if batch.len() > 0 {
+                let failures = deliver(&handle, port, batch).await;
+                outbox.failed.fetch_add(failures, Ordering::Relaxed);
+            }
+        }
+    }
+}

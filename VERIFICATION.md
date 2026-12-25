@@ -10,6 +10,14 @@ The [correlation example](examples/correlation/src/main.rt) gives the occupied a
 
 The recorder methods have no clock or transport dependency. Rattle's effect restriction still permits memory writes and atomics. The [machine code check](core/README.md#inspect-the-update-path) is specific to one compiler and binary. It cannot guarantee constant time, a scheduling bound or a particular throughput.
 
+## Capture and delivery
+
+The [queue](queue/src/lib.rt) proves bounded insertion into 32 slots, preservation of the existing prefix, a saturating loss count on a full queue, and transfer of the whole pending batch on drain. In the example, the owner reserves at most one prepared ID per slot before calling `push`. When no IDs remain, the example increments `rattle_export_skipped_total` directly. The queue’s own drop counter is a separate library property.
+
+The [classifier](export/reply/src/lib.rt) proves how a signed rejection count maps to acceptance, a warning, partial acceptance or an invalid result. It takes the number offered as an input. The network adapter computes the offered count. A failed RPC, oversized request, invalid response or partial rejection contributes one failed completion when any signal fails. A warning with no rejected records counts as success.
+
+The queue and classifier have their own library checks. The [transport](export/src/lib.rt), [mapping](export/src/capture.rt), clock, generated protobuf code and network tests were exercised through unproved builds. The tests use a 256 KiB encoded request limit and 64 KiB reply limit. They cannot establish a whole-process memory bound. There is no automatic retry, persistence, deduplication or graceful flush on exit.
+
 ## Negative tests
 
 [Eight changes](core/tests/mutations.py) test the boundary. Reusing or losing a stream token should fail ownership checking. Altering a reply, omitting status 500, making a bucket upper bound exclusive, counting a reset as success, hiding overflow or allocating a temporary vector should fail the corresponding proof obligation. Infrastructure, parse and unrelated type errors do not count.
@@ -18,13 +26,13 @@ The recorder methods have no clock or transport dependency. Rattle's effect rest
 
 - The example HTTP server and wire fixtures use `proved = False`. Build the libraries separately to check their own proofs. Neither the example executable nor the network path has an end-to-end proof.
 - A token is linear. A driver can still issue two tokens for the same stream. An application can edit the recorder's public fields. The integration must enforce a single owner and use the transition methods.
-- The loopback server demonstrates synchronous, bodyless application replies and asynchronous scrapes. Its resource limits rely on the pinned runtime and HTTP/2 implementation. A try-lock failure increments a separate machine-word diagnostic counter, which can wrap. This is a diagnostic example, without multi-worker snapshot aggregation or durability.
+- The loopback server demonstrates bodyless application replies, streaming replies with trailers, peer cancellation, disconnects and asynchronous scrapes. The adapter holds a pending guard across suspension. It creates and consumes the linear recorder token inside the guard’s drop routine, so one guard per real stream remains a runtime obligation. Its resource limits rely on the pinned runtime and HTTP/2 implementation. A try-lock failure increments a separate machine-word diagnostic counter, which can wrap. This is a diagnostic example, without multi-worker snapshot aggregation or durability.
 - A successful local send cannot establish peer receipt. The tests do not cover streaming RPC trailers or a deadline racing a reset. The recording example must not be used to infer those outcomes.
 - Prometheus text samples are decimal. Prometheus stores floating point samples and may round large integers. The recorder uses integer arithmetic with explicit overflow semantics.
-- The OTLP fixture uses synthetic IDs and timestamps. Independent protobuf decoding checks the chosen fields on the wire. It does not establish delivery, retry safety or compatibility with compressed gRPC messages.
+- The OTLP fixture uses synthetic IDs and timestamps. The live example creates fresh root contexts from nonblocking Linux random reads, without remote propagation. A startup Unix timestamp plus monotonic elapsed time supplies the end time, so subsequent wall-clock adjustments may cause drift. The live test verifies correlation after Collector ingestion, and uses a stalled TCP peer to exercise detail loss. These tests cannot establish downstream persistence or compatibility with compressed gRPC messages.
 
 ## Reproducing the checks
 
 Follow the commands in the [README](README.md). The recorded runs used Bazel 9.3.1 with `--define checked=take`, matching [cached upstream artifacts](https://github.com/suryarajendhran/rattle-builds/releases/tag/rattle-3237c1496) and Rattle at `3237c1496bb7566637d2bacf51c67d8c984d4e56`. This trusts those upstream artifacts. The local library checks ran on the source. For an independent check, use the normal commands without the cache flag. The Rattle compiler used here had SHA-256 `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0`.
 
-Before broader use, test real streaming termination and cancellation, trusted context parsing, bounded export queues, Collector interoperability, compression and overload. Benchmark capture disabled, counters alone and sampled detail at the same offered load. Compare the application replies and measure allocations, wait time, CPU, memory, loss, throughput and tail latency under normal traffic and a stalled sink.
+Before broader use, test gRPC stream termination, trusted context parsing, compression, multi-worker aggregation and extended outages. Benchmark capture disabled, counters alone and sampled detail at the same offered load. Compare the application replies and measure allocations, wait time, CPU, memory, loss, throughput and tail latency under normal traffic and a stalled sink.

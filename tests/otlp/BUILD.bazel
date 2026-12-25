@@ -5,6 +5,7 @@ rattle_binary(
     proved = False,
     tags = ["manual"],
     deps = [
+        "//tests/otlp/requests:otlp_requests",
         "//otlp",
         "@rattle//library/std",
         "@rattle_grpc//protobuf",

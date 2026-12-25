@@ -1,0 +1,108 @@
+//! Send the same three synthetic requests used by the wire tests on one loopback connection.
+
+#![targets("x86_64-linux")]
+
+use export_transport::{Clock, Socket};
+use rattle_async::{Handle, Runtime};
+use rattle_export::{Exporter, Outcome, Reply};
+use rattle_grpc::Code;
+use rattle_grpc::client::Channel;
+use rattle_h2::client;
+use std::env;
+use std::io::{self, Write};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::os::linux::exit_group;
+use std::println;
+use std::time::Duration;
+
+/// Only print the local outcome. A peer's diagnostic text can contain sensitive data.
+#[partial]
+#[unconfined]
+fn report(signal: &str, outcome: Outcome) -> bool {
+    match outcome {
+        Outcome::Answer(Reply::Accepted) => {
+            println!("{signal} ok");
+            return true;
+        }
+        Outcome::Answer(Reply::Warning) => {
+            println!("{signal} warning");
+            return true;
+        }
+        Outcome::Answer(Reply::Partial(count)) => println!("{signal} partial {count}"),
+        Outcome::Answer(Reply::Invalid) => println!("{signal} invalid"),
+        Outcome::Grpc(code) => println!("{signal} grpc {}", code.number()),
+        Outcome::TooLarge => println!("{signal} too_large"),
+    }
+    false
+}
+
+#[partial]
+#[unconfined]
+fn failed_to_connect(code: Code) -> bool {
+    report("trace", Outcome::Grpc(code));
+    report("logs", Outcome::Grpc(code));
+    report("metrics", Outcome::Grpc(code));
+    false
+}
+
+#[partial]
+#[unconfined]
+async fn send(handle: Handle, port: u16, timeout: Duration) -> bool {
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let stream = match handle.timeout(timeout, handle.connect(address)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(_)) => return failed_to_connect(Code::Unavailable),
+        Err(_) => return failed_to_connect(Code::DeadlineExceeded),
+    };
+    let (requests, connection) = client::connect(Socket(stream));
+    let _driver = handle.spawn(connection.run());
+    let channel = Channel::new(requests, Clock(handle), std::format!("127.0.0.1:{port}"));
+    let exporter = Exporter::new(channel, timeout);
+
+    let trace = otlp_requests::trace();
+    let trace_ok = report("trace", exporter.trace(&trace).await);
+    let logs = otlp_requests::logs();
+    let logs_ok = report("logs", exporter.logs(&logs).await);
+    let metrics = otlp_requests::metrics();
+    let metrics_ok = report("metrics", exporter.metrics(&metrics).await);
+    trace_ok && logs_ok && metrics_ok
+}
+
+#[partial]
+#[unconfined]
+fn run(port: u16, timeout: Duration) -> bool {
+    let Ok(runtime) = Runtime::new(1) else {
+        return failed_to_connect(Code::Unavailable);
+    };
+    let handle = runtime.handle().clone();
+    matches!(runtime.run(send(handle, port, timeout)), Ok(true))
+}
+
+#[partial]
+#[unconfined]
+fn arguments() -> Option<(u16, Duration)> {
+    let mut args = env::args();
+    args.next();
+    let port = args.next()?.parse::<u16>().ok()?;
+    let millis = match args.next() {
+        None => 3_000,
+        Some(text) => text.parse::<u64>().ok()?,
+    };
+    if port == 0 || millis == 0 || millis > 60_000 || args.next().is_some() {
+        return None;
+    }
+    Some((port, Duration::from_millis(millis)))
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let Some((port, timeout)) = arguments() else {
+        println!("usage: export PORT [TIMEOUT_MS]");
+        exit_group(2);
+    };
+    if !run(port, timeout) {
+        let _ = io::stdout().flush();
+        exit_group(1);
+    }
+}
