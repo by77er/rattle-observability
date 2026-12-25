@@ -128,6 +128,8 @@ The public API covers the following Bazel labels, their public Rattle items and 
 
 Requiring more of a caller or promising less in a contract breaks compatibility. The experimental OTLP adapter, generated bindings, example server, tests and tools may change in any release.
 
-## Sources and verification
+## License and sources
+
+Rattle Observability is licensed under the [Apache License, Version 2.0](LICENSE).
 
 See [verification boundaries](VERIFICATION.md) for the distinction between local proofs and integration tests. The [clock](examples/server/src/socket.rt) and [socket](export/transport/src/lib.rt) adapters are adapted from [rattle-h2](https://github.com/by77er/rattle-h2/blob/561d71ad7a6db7a5c953bd5c53648fc65e52a685/examples/hello/src/main.rt) under its [Apache 2.0 license](examples/server/licenses/rattle-h2.txt).

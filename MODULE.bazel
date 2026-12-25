@@ -1,6 +1,6 @@
 """Local HTTP telemetry and Prometheus exposition for Rattle."""
 
-module(name = "rattle_observability", version = "0.1.0")
+module(name = "rattle_observability", version = "0.1.1")
 
 # A checkout of Rattle with its compiler built at build/rattle. Another place can be given with
 # --override_module=rattle=/path/to/rattle/rattle, or by a root module's own local_path_override.
