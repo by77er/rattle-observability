@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "otlp_fixture",
+    proved = False,
+    tags = ["manual"],
+    deps = [
+        "//otlp",
+        "@rattle//library/std",
+        "@rattle_grpc//protobuf",
+    ],
+)

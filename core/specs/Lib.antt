@@ -1,0 +1,44 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌^◌
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from Rattle.rattle_observability.types use Duration, Responses
+
+abbrev pub empty : Responses
+empty = record {
+  completed = 0;
+  server_errors = 0;
+  resets = 0;
+  full = false;
+  duration = record {
+    count = 0;
+    sum_us = 0;
+    le_1ms = 0;
+    le_10ms = 0;
+    le_100ms = 0;
+    le_1s = 0;
+  };
+}
+
+-- Each finite bucket counts all observations at or below its upper bound.
+abbrev pub measured : Duration → ℕ → Duration
+measured d us = record {
+  count = d.count + 1;
+  sum_us = d.sum_us + us;
+  le_1ms = d.le_1ms + cond (leb us 1000) 1 0;
+  le_10ms = d.le_10ms + cond (leb us 10000) 1 0;
+  le_100ms = d.le_100ms + cond (leb us 100000) 1 0;
+  le_1s = d.le_1s + cond (leb us 1000000) 1 0;
+}
+
+-- Freeze the entire snapshot if either the observation count or the sum would overflow.
+abbrev pub recorded : Responses → Bool → ℕ → ℕ → Responses
+recorded old reset status us =
+  cond (old.full || leb (2 ^ 64) (old.duration.count + 1) || leb (2 ^ 64) (old.duration.sum_us + us))
+    (record old { full = true })
+    (record {
+      completed = old.completed + cond reset 0 1;
+      server_errors = old.server_errors + cond reset 0 (cond (leb 500 status && ltb status 600) 1 0);
+      resets = old.resets + cond reset 1 0;
+      full = false;
+      duration = measured old.duration us;
+    })

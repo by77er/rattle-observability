@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "server",
+    proved = False,
+    deps = [
+        "//core:rattle_observability",
+        "//prometheus:rattle_prometheus",
+        "@rattle//library/std",
+        "@rattle_async//runtime:rattle_async",
+        "@rattle_h2//server:rattle_h2",
+    ],
+)

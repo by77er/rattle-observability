@@ -1,0 +1,127 @@
+//! Keep one sampled HTTP completion until the consumer can turn it into a log and a span.
+//! The caller supplies validated IDs and a monotonic duration. No request data is retained.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use rattle_observability::{Responses, Stream};
+ghost { from Rattle.rattle_observability.specs use recorded };
+
+#[derive(Drop, Clone, Copy)]
+struct Context {
+    trace_high: u64,
+    trace_low: u64,
+    span_id: u64,
+    ghost trace: { 0 < trace_high + trace_low },
+    ghost span: { 0 < span_id },
+}
+
+#[derive(Drop, Clone, Copy)]
+struct Completion {
+    context: Context,
+    status: u16,
+    elapsed_us: u64,
+}
+
+#[derive(Drop)]
+struct Slot {
+    pending: Option<Completion>,
+    dropped_pairs: u64,
+}
+
+impl Slot {
+    /// Count every completion. When the consumer falls behind, preserve the older pair.
+    fn finish(&mut self, counts: &mut Responses, stream: Stream, event: Completion) -> u16
+        ensures { result ≡ event.status }
+        ensures metrics { counts.new ≡ recorded counts.old false event.status event.elapsed_us }
+        ensures accepted {
+            self.old.pending ≡ None →
+                (self.new.pending ≡ Some event) × (self.new.dropped_pairs ≡ self.old.dropped_pairs)
+        }
+        ensures busy {
+            (previous : _) → self.old.pending ≡ Some previous →
+                (self.new.pending ≡ Some previous)
+                    × (self.new.dropped_pairs ≡ min (2 ^ 64 - 1) (self.old.dropped_pairs + 1))
+        }
+        spec { λ run. limited_to (λ _ _ _ _ _. no_effects) this-clauses run }
+    {
+        let status = counts.finish(stream, event.status, event.elapsed_us);
+        match self.pending {
+            None => self.pending = Some(event),
+            Some(_) => {
+                if self.dropped_pairs < u64::MAX {
+                    self.dropped_pairs += 1;
+                }
+            }
+        }
+        status
+    }
+}
+
+#[derive(Drop)]
+struct ResponseLog {
+    context: Context,
+    status: u16,
+}
+
+#[derive(Drop)]
+struct ServerSpan {
+    context: Context,
+    status: u16,
+    elapsed_us: u64,
+}
+
+/// Project both records from the same event after taking it out of the slot.
+fn correlate(event: Completion) -> (ResponseLog, ServerSpan)
+    ensures log { (result.0.context ≡ event.context) × (result.0.status ≡ event.status) }
+    ensures span {
+        (result.1.context ≡ event.context) × (result.1.status ≡ event.status)
+            × (result.1.elapsed_us ≡ event.elapsed_us)
+    }
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    let log = ResponseLog { context: event.context, status: event.status };
+    let span = ServerSpan { context: event.context, status: event.status, elapsed_us: event.elapsed_us };
+    (log, span)
+}
+
+#[partial]
+fn main() {
+    let mut counts = Responses::new();
+    let mut slot = Slot { pending: None, dropped_pairs: 0 };
+    let first = Completion {
+        context: Context { trace_high: 12, trace_low: 34, span_id: 56 },
+        status: 503,
+        elapsed_us: 35_000,
+    };
+    let second = Completion {
+        context: Context { trace_high: 0, trace_low: 78, span_id: 90 },
+        status: 204,
+        elapsed_us: 500,
+    };
+
+    assert!(slot.finish(&mut counts, Stream::begin(), first) == 503);
+    assert!(slot.finish(&mut counts, Stream::begin(), second) == 204);
+    assert!(slot.dropped_pairs == 1);
+    assert!(counts.completed == 2);
+    assert!(counts.server_errors == 1);
+    assert!(counts.duration.sum_us == 35_500);
+
+    let (log, span) = correlate(slot.pending.take().unwrap());
+    assert!(log.context.trace_high == 12 && log.context.trace_low == 34);
+    assert!(log.context.span_id == 56);
+    assert!(span.context.trace_high == log.context.trace_high);
+    assert!(span.context.trace_low == log.context.trace_low);
+    assert!(span.context.span_id == log.context.span_id);
+    assert!(span.status == 503 && log.status == 503);
+    assert!(span.elapsed_us == 35_000);
+    assert!(slot.pending.is_none());
+
+    // A stalled consumer can exhaust even the loss counter. Replies still flow.
+    slot.dropped_pairs = u64::MAX;
+    assert!(slot.finish(&mut counts, Stream::begin(), second) == 204);
+    assert!(slot.finish(&mut counts, Stream::begin(), first) == 503);
+    assert!(slot.dropped_pairs == u64::MAX);
+    assert!(slot.pending.take().unwrap().context.span_id == 90);
+    assert!(counts.completed == 4);
+}

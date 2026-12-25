@@ -1,0 +1,130 @@
+//! One recorder per stream owner. The caller supplies elapsed time in microseconds.
+//! Neither clock access nor export belongs on the path through this library.
+
+#![targets("x86_64-linux")]
+#![total]
+
+/// Keep one token with each stream until the driver sees its terminal event.
+/// It can be moved, but cannot be copied or silently dropped.
+pub struct Stream {
+    seal: (),
+}
+
+impl Stream {
+    pub fn begin() -> Stream
+        ensures { result.seal ≡ tt }
+        spec { λ run. limited_to (λ _. no_effects) this-clauses run }
+    {
+        Stream { seal: () }
+    }
+}
+
+/// Cumulative, inclusive buckets. The last bucket, +Inf, is `count`.
+#[derive(Drop)]
+pub struct Duration {
+    pub count: u64,
+    pub sum_us: u64,
+    pub le_1ms: u64,
+    pub le_10ms: u64,
+    pub le_100ms: u64,
+    pub le_1s: u64,
+    ghost first: { le_1ms ≤ le_10ms },
+    ghost second: { le_10ms ≤ le_100ms },
+    ghost third: { le_100ms ≤ le_1s },
+    ghost last: { le_1s ≤ count },
+}
+
+impl Duration {
+    fn measure(&mut self, us: u64)
+        requires { self.old.count + 1 < 2 ^ 64 × self.old.sum_us + us < 2 ^ 64 }
+        ensures { self.new ≡ specs.measured self.old us }
+        spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+    {
+        self.count += 1;
+        self.sum_us += us;
+        self.le_1s += within(us, 1_000_000);
+        self.le_100ms += within(us, 100_000);
+        self.le_10ms += within(us, 10_000);
+        self.le_1ms += within(us, 1_000);
+    }
+}
+
+fn within(us: u64, limit: u64) -> u64
+    ensures { result ≡ cond (leb us limit) 1 0 }
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    if us <= limit { 1 } else { 0 }
+}
+
+/// Normal HTTP completions and resets are disjoint. Both contribute to duration.
+#[derive(Drop)]
+pub struct Responses {
+    pub completed: u64,
+    pub server_errors: u64,
+    pub resets: u64,
+    pub full: bool,
+    pub duration: Duration,
+    ghost subset: { server_errors ≤ completed },
+    ghost accounted: { completed + resets ≡ duration.count },
+}
+
+impl Responses {
+    pub fn new() -> Responses
+        ensures { result ≡ specs.empty }
+        spec { λ run. limited_to (λ _. no_effects) this-clauses run }
+    {
+        Responses {
+            completed: 0,
+            server_errors: 0,
+            resets: 0,
+            full: false,
+            duration: Duration {
+                count: 0,
+                sum_us: 0,
+                le_1ms: 0,
+                le_10ms: 0,
+                le_100ms: 0,
+                le_1s: 0,
+            },
+        }
+    }
+
+    /// Count a finished response and return the caller's status unchanged.
+    pub fn finish(&mut self, stream: Stream, status: u16, elapsed_us: u64) -> u16
+        ensures { result ≡ status }
+        ensures counts { self.new ≡ specs.recorded self.old false status elapsed_us }
+        spec { λ run. limited_to (λ _ _ _ _ _. no_effects) this-clauses run }
+    {
+        self.record(stream, false, status, elapsed_us);
+        status
+    }
+
+    /// A reset has no final response status.
+    pub fn reset(&mut self, stream: Stream, elapsed_us: u64)
+        ensures { self.new ≡ specs.recorded self.old true 0 elapsed_us }
+        spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+    {
+        self.record(stream, true, 0, elapsed_us);
+    }
+
+    fn record(&mut self, stream: Stream, reset: bool, status: u16, elapsed_us: u64)
+        ensures { self.new ≡ specs.recorded self.old reset status elapsed_us }
+        spec { λ run. limited_to (λ _ _ _ _ _ _. no_effects) this-clauses run }
+    {
+        let Stream { seal: () } = stream;
+        if self.full || self.duration.count == u64::MAX || self.duration.sum_us > u64::MAX - elapsed_us {
+            self.full = true;
+            return;
+        }
+
+        self.duration.measure(elapsed_us);
+        if reset {
+            self.resets += 1;
+        } else {
+            self.completed += 1;
+            if status >= 500 && status < 600 {
+                self.server_errors += 1;
+            }
+        }
+    }
+}

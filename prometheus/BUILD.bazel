@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "rattle_prometheus",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//core:rattle_observability",
+        "@rattle//library/std",
+    ],
+)

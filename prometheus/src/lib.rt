@@ -1,0 +1,95 @@
+//! Prometheus text 0.0.4 for a single response recorder.
+//! Capture the numbers while the recorder is available. Format them after releasing it.
+
+#![targets("x86_64-linux")]
+
+use rattle_observability::Responses;
+use std::format;
+use std::vec::Vec;
+
+pub const CONTENT_TYPE: &[u8] = b"text/plain; version=0.0.4; charset=utf-8";
+
+/// A fixed set of samples. No field comes from a URL or other request text.
+#[derive(Drop)]
+pub struct Snapshot {
+    completed: u64,
+    server_errors: u64,
+    resets: u64,
+    full: bool,
+    le_1ms: u64,
+    le_10ms: u64,
+    le_100ms: u64,
+    le_1s: u64,
+    count: u64,
+    sum_us: u64,
+}
+
+impl Snapshot {
+    pub fn capture(responses: &Responses) -> Snapshot
+        ensures { result.completed ≡ responses.now.completed }
+        ensures errors { result.server_errors ≡ responses.now.server_errors }
+        ensures resets { result.resets ≡ responses.now.resets }
+        ensures frozen { result.full ≡ responses.now.full }
+        ensures first { result.le_1ms ≡ responses.now.duration.le_1ms }
+        ensures second { result.le_10ms ≡ responses.now.duration.le_10ms }
+        ensures third { result.le_100ms ≡ responses.now.duration.le_100ms }
+        ensures fourth { result.le_1s ≡ responses.now.duration.le_1s }
+        ensures count { result.count ≡ responses.now.duration.count }
+        ensures sum { result.sum_us ≡ responses.now.duration.sum_us }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+    {
+        let duration = &responses.duration;
+        Snapshot {
+            completed: responses.completed,
+            server_errors: responses.server_errors,
+            resets: responses.resets,
+            full: responses.full,
+            le_1ms: duration.le_1ms,
+            le_10ms: duration.le_10ms,
+            le_100ms: duration.le_100ms,
+            le_1s: duration.le_1s,
+            count: duration.count,
+            sum_us: duration.sum_us,
+        }
+    }
+
+    /// Emit integer counts and an exact decimal conversion of microseconds to seconds.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2048);
+        counter(&mut out, "rattle_http_responses_total", "Completed HTTP responses.", self.completed);
+        counter(&mut out, "rattle_http_server_errors_total", "Completed HTTP 5xx responses.", self.server_errors);
+        counter(&mut out, "rattle_http_resets_total", "Streams reset before completion.", self.resets);
+
+        out.extend_from_slice(b"# HELP rattle_http_recorder_full Counts frozen after overflow.\n");
+        out.extend_from_slice(b"# TYPE rattle_http_recorder_full gauge\n");
+        if self.full {
+            out.extend_from_slice(b"rattle_http_recorder_full 1\n");
+        } else {
+            out.extend_from_slice(b"rattle_http_recorder_full 0\n");
+        }
+
+        out.extend_from_slice(b"# HELP rattle_http_duration_seconds Time until local completion or reset.\n");
+        out.extend_from_slice(b"# TYPE rattle_http_duration_seconds histogram\n");
+        bucket(&mut out, "0.001", self.le_1ms);
+        bucket(&mut out, "0.01", self.le_10ms);
+        bucket(&mut out, "0.1", self.le_100ms);
+        bucket(&mut out, "1", self.le_1s);
+        bucket(&mut out, "+Inf", self.count);
+
+        let seconds = self.sum_us / 1_000_000;
+        let fraction = self.sum_us % 1_000_000;
+        out.extend_from_slice(format!("rattle_http_duration_seconds_sum {seconds}.{fraction:06}\n").as_bytes());
+        out.extend_from_slice(format!("rattle_http_duration_seconds_count {}\n", self.count).as_bytes());
+        out
+    }
+}
+
+fn counter(out: &mut Vec<u8>, name: &str, help: &str, value: u64) {
+    out.extend_from_slice(format!("# HELP {name} {help}\n").as_bytes());
+    out.extend_from_slice(format!("# TYPE {name} counter\n").as_bytes());
+    out.extend_from_slice(format!("{name} {value}\n").as_bytes());
+}
+
+fn bucket(out: &mut Vec<u8>, bound: &str, value: u64) {
+    out.extend_from_slice(format!("rattle_http_duration_seconds_bucket{{le=\"{bound}\"}} {value}\n").as_bytes());
+}

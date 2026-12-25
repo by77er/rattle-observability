@@ -1,0 +1,18 @@
+load("@rattle_grpc//codegen:defs.bzl", "rattle_proto_library")
+
+# One crate keeps shared resource and attribute types identical across all three signals.
+rattle_proto_library(
+    name = "otlp",
+    srcs = [
+        "@otel_proto//:opentelemetry/proto/common/v1/common.proto",
+        "@otel_proto//:opentelemetry/proto/resource/v1/resource.proto",
+        "@otel_proto//:opentelemetry/proto/trace/v1/trace.proto",
+        "@otel_proto//:opentelemetry/proto/metrics/v1/metrics.proto",
+        "@otel_proto//:opentelemetry/proto/logs/v1/logs.proto",
+        "@otel_proto//:opentelemetry/proto/collector/metrics/v1/metrics_service.proto",
+        "@otel_proto//:opentelemetry/proto/collector/logs/v1/logs_service.proto",
+        "@otel_proto//:opentelemetry/proto/collector/trace/v1/trace_service.proto",
+    ],
+    tags = ["manual"],
+    visibility = ["//tests/otlp:__pkg__"],
+)

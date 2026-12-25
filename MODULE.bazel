@@ -1,0 +1,79 @@
+"""Local HTTP telemetry and Prometheus exposition for Rattle."""
+
+module(name = "rattle_observability", version = "0.0.0")
+
+# A checkout of Rattle with its compiler built at build/rattle. Another place can be given with
+# --override_module=rattle=/path/to/rattle/rattle, or by a root module's own local_path_override.
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../ext/rattle/rattle",
+)
+
+bazel_dep(name = "rattle_h2", version = "0.1.0", dev_dependency = True)
+git_override(
+    module_name = "rattle_h2",
+    remote = "https://github.com/by77er/rattle-h2.git",
+    commit = "561d71ad7a6db7a5c953bd5c53648fc65e52a685",
+)
+
+bazel_dep(name = "rattle_transport", version = "0.1.0", dev_dependency = True)
+git_override(
+    module_name = "rattle_transport",
+    remote = "https://github.com/by77er/rattle-transport.git",
+    commit = "ae14c39e2d4f3d3bde0e6ab04fcce929b25b9eb4",  # v0.1.0
+)
+
+# Only the examples and tests use this runtime. For a checkout of it, pass --override_module=rattle_async=PATH.
+bazel_dep(name = "rattle_async", version = "0.1.0", dev_dependency = True)
+git_override(
+    module_name = "rattle_async",
+    remote = "https://github.com/by77er/rattle-async.git",
+    commit = "f83a0799c31852a0fa9e25f977e0813e7981b568",  # main, before 0.2.0
+)
+
+# rules_rust reads only the root module's settings, so a module that uses this one needs these too. They are Rattle's
+# own, for its proof checker.
+bazel_dep(name = "rules_rust", version = "0.74.0")
+bazel_dep(name = "rules_shell", version = "0.8.0")
+rust = use_extension("@rules_rust//rust:extensions.bzl", "rust", dev_dependency = True)
+rust.toolchain(
+    edition = "2024",
+    extra_exec_rustc_flags = ["-Clink-arg=-fuse-ld=bfd"],
+    extra_rustc_flags = [
+        "-Copt-level=3",
+        "-Clink-arg=-fuse-ld=bfd",
+        "-Clink-arg=-Wl,--build-id=sha1",
+    ],
+    versions = ["nightly/2026-08-15"],
+)
+use_repo(rust, "rust_toolchains")
+register_toolchains(
+    "@rust_toolchains//:all",
+    dev_dependency = True,
+)
+
+# Experimental OTLP bindings. The recorder and scrape encoder do not import these.
+bazel_dep(name = "rattle_grpc", version = "0.1.0", dev_dependency = True)
+git_override(
+    module_name = "rattle_grpc",
+    remote = "https://github.com/by77er/rattle-grpc.git",
+    commit = "7e45c8bda6535d6007cb26641955e6298ac741aa",
+)
+bazel_dep(name = "rattle_service", version = "0.1.0", dev_dependency = True)
+git_override(
+    module_name = "rattle_service",
+    remote = "https://github.com/by77er/rattle-service.git",
+    commit = "f86928c4741c59a4b781b893d7dea9b27965756a",
+)
+
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+http_archive(
+    name = "otel_proto",
+    build_file_content = 'exports_files(glob(["opentelemetry/proto/**/*.proto"]))',
+    dev_dependency = True,
+    sha256 = "d2a08bd1fc60977ace2825da1c20c4a357a92da0f4488d489679589060533d3d",
+    strip_prefix = "opentelemetry-proto-ecc4a208ffff407fe3d29740ae7cc7f998e4a9d0",
+    type = "tar.gz",
+    url = "https://codeload.github.com/open-telemetry/opentelemetry-proto/tar.gz/ecc4a208ffff407fe3d29740ae7cc7f998e4a9d0",
+)

@@ -1,0 +1,99 @@
+//! Three binary Export requests for one synthetic completion.
+//! Select one signal on the command line. Standard output is raw protobuf.
+
+#![targets("x86_64-linux")]
+
+use otlp::{
+    Exemplar, Exemplar_Value, ExportLogsServiceRequest, ExportMetricsServiceRequest, ExportTraceServiceRequest,
+    LogRecord, Metric, Metric_Data, NumberDataPoint, NumberDataPoint_Value, ResourceLogs, ResourceMetrics,
+    ResourceSpans, ScopeLogs, ScopeMetrics, ScopeSpans, Span, Sum,
+};
+use protobuf::message::{self, Message};
+use std::env;
+use std::io::{self, Write};
+use std::vec::Vec;
+
+const TRACE_ID: &[u8] = b"0123456789abcdef";
+const SPAN_ID: &[u8] = b"abcdefgh";
+const START: u64 = 1_700_000_000_000_000_000;
+const END: u64 = START + 35_000_000;
+
+fn trace() -> Vec<u8> {
+    let mut span = Span::new();
+    span.trace_id = TRACE_ID.to_vec();
+    span.span_id = SPAN_ID.to_vec();
+    span.name = "GET /".to_string();
+    span.kind = 2; // SERVER
+    span.start_time_unix_nano = START;
+    span.end_time_unix_nano = END;
+    span.flags = 1;
+
+    let mut scope = ScopeSpans::new();
+    scope.spans.push(span);
+    let mut resource = ResourceSpans::new();
+    resource.scope_spans.push(scope);
+    let mut request = ExportTraceServiceRequest::new();
+    request.resource_spans.push(resource);
+    message::encode(&request)
+}
+
+fn logs() -> Vec<u8> {
+    let mut record = LogRecord::new();
+    record.trace_id = TRACE_ID.to_vec();
+    record.span_id = SPAN_ID.to_vec();
+    record.time_unix_nano = END;
+    record.event_name = "http.response.completed".to_string();
+    record.severity_number = 9; // INFO
+    record.flags = 1;
+
+    let mut scope = ScopeLogs::new();
+    scope.log_records.push(record);
+    let mut resource = ResourceLogs::new();
+    resource.scope_logs.push(scope);
+    let mut request = ExportLogsServiceRequest::new();
+    request.resource_logs.push(resource);
+    message::encode(&request)
+}
+
+fn metrics() -> Vec<u8> {
+    let mut exemplar = Exemplar::new();
+    exemplar.trace_id = TRACE_ID.to_vec();
+    exemplar.span_id = SPAN_ID.to_vec();
+    exemplar.time_unix_nano = END;
+    exemplar.value = Some(Exemplar_Value::AsInt(1));
+
+    let mut point = NumberDataPoint::new();
+    point.start_time_unix_nano = START;
+    point.time_unix_nano = END;
+    point.value = Some(NumberDataPoint_Value::AsInt(1));
+    point.exemplars.push(exemplar);
+
+    let mut sum = Sum::new();
+    sum.aggregation_temporality = 2; // CUMULATIVE
+    sum.is_monotonic = true;
+    sum.data_points.push(point);
+    let mut metric = Metric::new();
+    metric.name = "rattle.http.responses".to_string();
+    metric.unit = "{response}".to_string();
+    metric.data_ = Some(Metric_Data::Sum(sum));
+
+    let mut scope = ScopeMetrics::new();
+    scope.metrics.push(metric);
+    let mut resource = ResourceMetrics::new();
+    resource.scope_metrics.push(scope);
+    let mut request = ExportMetricsServiceRequest::new();
+    request.resource_metrics.push(resource);
+    message::encode(&request)
+}
+
+#[unconfined]
+fn main() {
+    let signal = env::args().nth(1).expect("expected a signal name");
+    let bytes = match signal.as_str() {
+        "trace" => trace(),
+        "logs" => logs(),
+        "metrics" => metrics(),
+        _ => panic!("unknown signal"),
+    };
+    io::stdout().write_all(&bytes).expect("cannot write protobuf");
+}

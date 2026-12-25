@@ -1,0 +1,65 @@
+//! TCP and timer adapters based on rattle-h2/examples/hello (Apache-2.0).
+
+use rattle_async::net::TcpStream;
+use rattle_async::Handle;
+use rattle_h2::{Alarm, Clock, Transport};
+use std::boxed::Box;
+use std::io;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+#[derive(Drop)]
+pub(crate) struct Socket(pub(crate) TcpStream);
+
+impl Transport for Socket {
+    #[partial]
+    #[unconfined]
+    fn poll_read(&mut self, context: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<usize>> {
+        self.0.poll_read(context, buffer)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn poll_write(&mut self, context: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        self.0.poll_write(context, bytes)
+    }
+
+    fn poll_flush(&mut self, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    /// Dropping the socket closes it.
+    fn poll_close(&mut self, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// The runtime's time, which can wait.
+#[derive(Drop)]
+pub(crate) struct Ticks {
+    handle: Handle,
+    begun: Instant,
+}
+
+impl Clock for Ticks {
+    #[partial]
+    #[unconfined]
+    fn millis(&self) -> u64 {
+        let millis = self.begun.elapsed().as_millis();
+        if millis > u64::MAX as u128 { u64::MAX } else { millis as u64 }
+    }
+
+    #[partial]
+    #[unconfined]
+    fn alarm(&self, millis: u64) -> Option<Alarm> {
+        Some(Box::pin(self.handle.sleep(Duration::from_millis(millis))))
+    }
+}
+
+impl Ticks {
+    #[partial]
+    #[unconfined]
+    pub(crate) fn new(handle: Handle) -> Ticks {
+        Ticks { handle, begun: Instant::now() }
+    }
+}

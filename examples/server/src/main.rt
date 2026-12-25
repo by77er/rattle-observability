@@ -1,0 +1,166 @@
+//! A loopback HTTP/2 server. Calls to /metrics never count themselves.
+
+#![targets("x86_64-linux")]
+
+mod socket;
+
+use rattle_async::net::TcpStream;
+use rattle_async::{Handle, Runtime};
+use rattle_h2::{Field, Patience, Request, Reset, Response, Server};
+use rattle_observability::{Responses, Stream};
+use rattle_prometheus::{CONTENT_TYPE, Snapshot};
+use socket::{Socket, Ticks};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use std::{env, io, println};
+
+/// One worker owns the recorder. Never hold its guard across formatting, I/O or suspension.
+#[derive(Drop)]
+struct State {
+    enabled: bool,
+    counts: Mutex<Responses>,
+    connections: AtomicUsize,
+    missed: AtomicUsize,
+}
+
+struct Connection(Arc<State>);
+
+impl Drop for Connection {
+    #[partial]
+    #[unconfined]
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn field(name: &[u8], value: &[u8]) -> Field {
+    Field { name: name.to_vec(), value: value.to_vec() }
+}
+
+/// The application has no telemetry parameters.
+fn route(request: &Request) -> u16 {
+    match request.get(b":path") {
+        Some(b"/") => 204,
+        Some(b"/fail") => 503,
+        _ => 404,
+    }
+}
+
+/// Bodyless responses end at send_empty. Success here means local acceptance of END_STREAM.
+#[partial]
+#[unconfined]
+fn respond(state: &State, request: Request, response: Response) {
+    let began = if state.enabled { Some(Instant::now()) } else { None };
+    let status = route(&request);
+    let result = response.send_empty(&[field(b":status", status.to_string().as_bytes())]);
+    let Some(began) = began else {
+        return;
+    };
+    let elapsed = began.elapsed().as_micros().min(u64::MAX as u128) as u64;
+
+    let Ok(mut counts) = state.counts.try_lock() else {
+        state.missed.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let stream = Stream::begin();
+    match result {
+        Ok(()) => {
+            counts.finish(stream, status, elapsed);
+        }
+        Err(_) => counts.reset(stream, elapsed),
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn scrape(response: Response, snapshot: Snapshot, missed: usize) -> Result<(), Reset> {
+    let mut bytes = snapshot.encode();
+    bytes.extend_from_slice(b"# HELP rattle_http_missed_total Observations skipped during contention.\n");
+    bytes.extend_from_slice(b"# TYPE rattle_http_missed_total counter\n");
+    bytes.extend_from_slice(std::format!("rattle_http_missed_total {missed}\n").as_bytes());
+    let fields = [
+        field(b":status", b"200"),
+        field(b"content-type", CONTENT_TYPE),
+        field(b"cache-control", b"no-store"),
+    ];
+    response.send(&fields)?.end(&bytes).await
+}
+
+#[partial]
+#[unconfined]
+fn metrics(handle: &Handle, state: &State, request: Request, response: Response) {
+    if request.get(b":method") != Some(b"GET") {
+        let _ = response.send_empty(&[field(b":status", b"405"), field(b"allow", b"GET")]);
+        return;
+    }
+    let snapshot = {
+        let Ok(counts) = state.counts.try_lock() else {
+            let _ = response.send_empty(&[field(b":status", b"503")]);
+            return;
+        };
+        Snapshot::capture(&counts)
+    };
+    let missed = state.missed.load(Ordering::Relaxed);
+    let _task = handle.spawn(scrape(response, snapshot, missed));
+}
+
+#[partial]
+#[unconfined]
+async fn talk(handle: Handle, stream: TcpStream, connection: Connection) {
+    let clock = Ticks::new(handle.clone());
+    let stalls = Ticks::new(handle.clone());
+    let mut server = Server::with_clock(Socket(stream), Patience::usual(), clock)
+        .idle(5_000)
+        .stalled(3_000, stalls);
+
+    while let Some(Ok((request, _body, response))) = server.accept().await {
+        match request.get(b":path") {
+            Some(b"/metrics") => metrics(&handle, &connection.0, request, response),
+            _ => respond(&connection.0, request, response),
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+async fn serve(handle: Handle, port: u16, enabled: bool) -> io::Result<()> {
+    let mut listener = handle.listen(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?;
+    let state = Arc::new(State {
+        enabled,
+        counts: Mutex::new(Responses::new()),
+        connections: AtomicUsize::new(0),
+        missed: AtomicUsize::new(0),
+    });
+    loop {
+        let (stream, _address) = listener.accept().await?;
+        let connection = Connection(state.clone());
+        if state.connections.fetch_add(1, Ordering::Relaxed) < 16 {
+            let _task = handle.spawn(talk(handle.clone(), stream, connection));
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let mut args = env::args().skip(1);
+    let port = match args.next() {
+        Some(value) => value.parse::<u16>().expect("expected a port number"),
+        None => 9464,
+    };
+    let enabled = match args.next() {
+        None => true,
+        Some(option) if option.as_str() == "--disabled" => false,
+        _ => {
+            println!("usage: server [PORT [--disabled]]");
+            return;
+        }
+    };
+    let runtime = Runtime::new(1).expect("cannot start the runtime");
+    let handle = runtime.handle().clone();
+    if let Ok(Err(error)) = runtime.run(serve(handle, port, enabled)) {
+        println!("{error}");
+    }
+}

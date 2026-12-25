@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "fixture",
+    proved = False,
+    deps = [
+        "//core:rattle_observability",
+        "//prometheus:rattle_prometheus",
+        "@rattle//library/std",
+    ],
+)

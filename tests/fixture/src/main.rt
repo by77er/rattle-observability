@@ -1,0 +1,21 @@
+//! A deterministic scrape to check with an independent Prometheus parser.
+
+#![targets("x86_64-linux")]
+
+use rattle_observability::{Responses, Stream};
+use rattle_prometheus::Snapshot;
+use std::io::{self, Write};
+
+#[unconfined]
+fn main() {
+    let mut counts = Responses::new();
+    counts.finish(Stream::begin(), 200, 1_000);
+    counts.finish(Stream::begin(), 500, 10_000);
+    counts.finish(Stream::begin(), 599, 100_000);
+    counts.reset(Stream::begin(), 1_000_000);
+    counts.finish(Stream::begin(), 404, 1_889_007);
+
+    let snapshot = Snapshot::capture(&counts);
+    counts.finish(Stream::begin(), 503, 1);
+    io::stdout().write_all(&snapshot.encode()).expect("cannot write scrape");
+}

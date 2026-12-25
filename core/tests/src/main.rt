@@ -1,0 +1,162 @@
+//! Check the recorder through the same interface a stream driver uses.
+
+#![dialect(Rust)]
+
+use rattle_observability::{Duration, Responses, Stream};
+
+fn status_edges() {
+    let mut responses = Responses::new();
+    assert!(responses.completed == 0);
+    assert!(responses.server_errors == 0);
+    assert!(responses.resets == 0);
+    assert!(responses.duration.count == 0);
+    assert!(responses.duration.sum_us == 0);
+    assert!(!responses.full);
+
+    assert!(responses.finish(Stream::begin(), 499, 2) == 499);
+    assert!(responses.server_errors == 0);
+    assert!(responses.finish(Stream::begin(), 500, 3) == 500);
+    assert!(responses.server_errors == 1);
+    assert!(responses.finish(Stream::begin(), 599, 5) == 599);
+    assert!(responses.server_errors == 2);
+    assert!(responses.finish(Stream::begin(), 600, 7) == 600);
+    assert!(responses.server_errors == 2);
+    assert!(responses.completed == 4);
+    assert!(responses.resets == 0);
+    assert!(responses.duration.count == 4);
+    assert!(responses.duration.sum_us == 17);
+    assert!(!responses.full);
+}
+
+fn one_duration(elapsed_us: u64, buckets: [u64; 4]) {
+    let mut responses = Responses::new();
+    assert!(responses.finish(Stream::begin(), 204, elapsed_us) == 204);
+
+    let duration = &responses.duration;
+    assert!(duration.sum_us == elapsed_us);
+    assert!(duration.count == 1);
+    assert!(duration.le_1ms == buckets[0]);
+    assert!(duration.le_10ms == buckets[1]);
+    assert!(duration.le_100ms == buckets[2]);
+    assert!(duration.le_1s == buckets[3]);
+    assert!(!responses.full);
+}
+
+fn duration_edges() {
+    one_duration(0, [1, 1, 1, 1]);
+    one_duration(1, [1, 1, 1, 1]);
+    one_duration(1_000, [1, 1, 1, 1]);
+    one_duration(1_001, [0, 1, 1, 1]);
+    one_duration(10_000, [0, 1, 1, 1]);
+    one_duration(10_001, [0, 0, 1, 1]);
+    one_duration(100_000, [0, 0, 1, 1]);
+    one_duration(100_001, [0, 0, 0, 1]);
+    one_duration(1_000_000, [0, 0, 0, 1]);
+    one_duration(1_000_001, [0, 0, 0, 0]);
+}
+
+fn overlapping_streams() {
+    let mut responses = Responses::new();
+    let first = Stream::begin();
+    let second = Stream::begin();
+    let third = Stream::begin();
+
+    responses.reset(second, 10_000);
+    assert!(responses.finish(third, 503, 500) == 503);
+    assert!(responses.finish(first, 200, 100_001) == 200);
+    assert!(responses.completed == 2);
+    assert!(responses.server_errors == 1);
+    assert!(responses.resets == 1);
+    assert!(responses.duration.count == 3);
+    assert!(responses.duration.sum_us == 110_501);
+    assert!(responses.duration.le_1ms == 1);
+    assert!(responses.duration.le_10ms == 2);
+    assert!(responses.duration.le_100ms == 2);
+    assert!(responses.duration.le_1s == 3);
+    assert!(!responses.full);
+}
+
+fn check_last_snapshot(responses: &Responses) {
+    assert!(responses.completed == 1);
+    assert!(responses.server_errors == 0);
+    assert!(responses.resets == 1);
+    assert!(responses.duration.count == 2);
+    assert!(responses.duration.sum_us == u64::MAX);
+    assert!(responses.duration.le_1ms == 1);
+    assert!(responses.duration.le_10ms == 1);
+    assert!(responses.duration.le_100ms == 1);
+    assert!(responses.duration.le_1s == 1);
+}
+
+fn sum_overflow(reset: bool) {
+    let mut responses = Responses::new();
+    responses.reset(Stream::begin(), u64::MAX);
+    assert!(!responses.full);
+    assert!(responses.finish(Stream::begin(), 200, 0) == 200);
+    check_last_snapshot(&responses);
+    assert!(!responses.full);
+
+    if reset {
+        responses.reset(Stream::begin(), 1);
+    } else {
+        assert!(responses.finish(Stream::begin(), 500, 1) == 500);
+    }
+    assert!(responses.full);
+    check_last_snapshot(&responses);
+
+    // These would still fit in the sum. Once full, the whole snapshot stays frozen.
+    responses.reset(Stream::begin(), 0);
+    assert!(responses.finish(Stream::begin(), 503, 0) == 503);
+    assert!(responses.full);
+    check_last_snapshot(&responses);
+}
+
+fn check_last_count(responses: &Responses) {
+    assert!(responses.completed == u64::MAX);
+    assert!(responses.server_errors == u64::MAX);
+    assert!(responses.resets == 0);
+    assert!(responses.duration.count == u64::MAX);
+    assert!(responses.duration.sum_us == 1);
+    assert!(responses.duration.le_1ms == u64::MAX);
+    assert!(responses.duration.le_10ms == u64::MAX);
+    assert!(responses.duration.le_100ms == u64::MAX);
+    assert!(responses.duration.le_1s == u64::MAX);
+}
+
+fn count_overflow() {
+    // Start one observation short of the limit. Every prior response took zero microseconds.
+    let previous = u64::MAX - 1;
+    let mut responses = Responses {
+        completed: previous,
+        server_errors: previous,
+        resets: 0,
+        full: false,
+        duration: Duration {
+            count: previous,
+            sum_us: 0,
+            le_1ms: previous,
+            le_10ms: previous,
+            le_100ms: previous,
+            le_1s: previous,
+        },
+    };
+    assert!(responses.finish(Stream::begin(), 599, 1) == 599);
+    assert!(!responses.full);
+    check_last_count(&responses);
+
+    responses.reset(Stream::begin(), 1);
+    assert!(responses.full);
+    check_last_count(&responses);
+    assert!(responses.finish(Stream::begin(), 500, 1) == 500);
+    assert!(responses.full);
+    check_last_count(&responses);
+}
+
+fn main() {
+    status_edges();
+    duration_edges();
+    overlapping_streams();
+    sum_overflow(true);
+    sum_overflow(false);
+    count_overflow();
+}
