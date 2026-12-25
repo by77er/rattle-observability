@@ -8,7 +8,7 @@ mod trace;
 
 use export_transport::Socket;
 use job_scope::JobLayer;
-use publish::Outbox;
+use publish::{ExportCounts, Outbox};
 use rattle_async::net::TcpStream;
 use rattle_async::{Handle, Runtime};
 use rattle_h2::{Field, Patience, Request, Reset, Response, Server};
@@ -169,7 +169,8 @@ fn respond(handle: &Handle, state: &Arc<State>, request: Request, response: Resp
 
 #[partial]
 #[unconfined]
-async fn scrape(response: Response, snapshot: Snapshot, missed: usize, skipped: usize, failed: usize) -> Result<(), Reset> {
+async fn scrape(response: Response, snapshot: Snapshot, missed: usize, exports: ExportCounts) -> Result<(), Reset> {
+    let ExportCounts { skipped, failed, deadlines, settled } = exports;
     let mut bytes = snapshot.encode();
     bytes.extend_from_slice(b"# HELP rattle_http_missed_total Observations skipped on clock failure or recorder contention.\n");
     bytes.extend_from_slice(b"# TYPE rattle_http_missed_total counter\n");
@@ -180,6 +181,12 @@ async fn scrape(response: Response, snapshot: Snapshot, missed: usize, skipped: 
     bytes.extend_from_slice(b"# HELP rattle_export_failed_total Upper bound on completions missing one or more export acknowledgments.\n");
     bytes.extend_from_slice(b"# TYPE rattle_export_failed_total counter\n");
     bytes.extend_from_slice(std::format!("rattle_export_failed_total {failed}\n").as_bytes());
+    bytes.extend_from_slice(b"# HELP rattle_export_deadlines_total Signal RPCs that returned DEADLINE_EXCEEDED.\n");
+    bytes.extend_from_slice(b"# TYPE rattle_export_deadlines_total counter\n");
+    bytes.extend_from_slice(std::format!("rattle_export_deadlines_total {deadlines}\n").as_bytes());
+    bytes.extend_from_slice(b"# HELP rattle_export_settled_total Captured completions whose export attempt has finished.\n");
+    bytes.extend_from_slice(b"# TYPE rattle_export_settled_total counter\n");
+    bytes.extend_from_slice(std::format!("rattle_export_settled_total {settled}\n").as_bytes());
     let fields = [
         field(b":status", b"200"),
         field(b"content-type", CONTENT_TYPE),
@@ -203,11 +210,11 @@ fn metrics(handle: &Handle, state: &State, request: Request, response: Response)
         Snapshot::capture(&counts)
     };
     let missed = state.missed.load(Ordering::Relaxed);
-    let (skipped, failed) = match &state.outbox {
-        Some(outbox) => (outbox.skipped.load(Ordering::Relaxed), outbox.failed.load(Ordering::Relaxed)),
-        None => (0, 0),
+    let exports = match &state.outbox {
+        Some(outbox) => outbox.counts(),
+        None => ExportCounts::default(),
     };
-    let _task = handle.spawn(scrape(response, snapshot, missed, skipped, failed));
+    let _task = handle.spawn(scrape(response, snapshot, missed, exports));
 }
 
 #[derive(Drop)]

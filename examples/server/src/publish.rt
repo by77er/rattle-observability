@@ -3,7 +3,8 @@
 
 use export_transport::{Clock, Socket};
 use rattle_async::{Handle, context};
-use rattle_export::{Exporter, Requests};
+use rattle_export::{Exporter, Outcome, Requests};
+use rattle_grpc::Code;
 use rattle_grpc::client::Channel;
 use rattle_h2::client;
 use rattle_queue::{Batch, CAPACITY, Completion, Context, Queue, Route};
@@ -25,8 +26,18 @@ struct Buffer {
 pub(crate) struct Outbox {
     buffer: Mutex<Buffer>,
     anchor: Option<(Instant, u64)>,
-    pub(crate) skipped: AtomicUsize,
-    pub(crate) failed: AtomicUsize,
+    skipped: AtomicUsize,
+    failed: AtomicUsize,
+    deadlines: AtomicUsize,
+    settled: AtomicUsize,
+}
+
+#[derive(Drop, Default)]
+pub(crate) struct ExportCounts {
+    pub(crate) skipped: usize,
+    pub(crate) failed: usize,
+    pub(crate) deadlines: usize,
+    pub(crate) settled: usize,
 }
 
 #[partial]
@@ -64,6 +75,17 @@ fn anchor() -> Option<(Instant, u64)> {
 }
 
 impl Outbox {
+    pub(crate) fn counts(&self) -> ExportCounts {
+        // A settled batch has already charged its failures and deadline expirations.
+        let settled = self.settled.load(Ordering::Acquire);
+        ExportCounts {
+            skipped: self.skipped.load(Ordering::Relaxed),
+            failed: self.failed.load(Ordering::Relaxed),
+            deadlines: self.deadlines.load(Ordering::Relaxed),
+            settled,
+        }
+    }
+
     #[partial]
     #[unconfined]
     pub(crate) fn start(handle: Handle, port: u16) -> Arc<Outbox> {
@@ -73,6 +95,8 @@ impl Outbox {
             anchor: anchor(),
             skipped: AtomicUsize::new(0),
             failed: AtomicUsize::new(0),
+            deadlines: AtomicUsize::new(0),
+            settled: AtomicUsize::new(0),
         });
         let _worker = handle.spawn(context::detached(publish(handle.clone(), port, outbox.clone())));
         outbox
@@ -145,18 +169,25 @@ impl Outbox {
     }
 }
 
+fn deadline(outcome: &Outcome) -> usize {
+    match outcome {
+        Outcome::Grpc(Code::DeadlineExceeded) => 1,
+        _ => 0,
+    }
+}
+
 /// A batch shares one connection and at most three unary RPCs. Never replay a partial success.
 #[partial]
 #[unconfined]
-async fn deliver(handle: &Handle, port: u16, batch: Batch) -> usize {
+async fn deliver(handle: &Handle, port: u16, batch: Batch, outbox: &Outbox) -> usize {
     let total = batch.len();
     let projection = Requests::from_batch(&batch);
     let Some(messages) = projection.requests else {
         return total;
     };
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let timeout = Duration::from_millis(500);
-    let Ok(Ok(stream)) = handle.timeout(timeout, handle.connect(address)).await else {
+    let connect_timeout = Duration::from_millis(500);
+    let Ok(Ok(stream)) = handle.timeout(connect_timeout, handle.connect(address)).await else {
         return total;
     };
 
@@ -165,10 +196,12 @@ async fn deliver(handle: &Handle, port: u16, batch: Batch) -> usize {
     let (requests, connection) = client::connect(Socket(stream));
     let driver = handle.spawn(connection.run());
     let channel = Channel::new(requests, Clock(handle.clone()), std::format!("127.0.0.1:{port}"));
-    let exporter = Exporter::new(channel, timeout);
+    let exporter = Exporter::new(channel, Duration::from_secs(1));
 
     let report = exporter.send(&messages).await;
     driver.cancel();
+    let deadlines = deadline(&report.trace) + deadline(&report.logs) + deadline(&report.metrics);
+    outbox.deadlines.fetch_add(deadlines, Ordering::Relaxed);
     report.failure_bound(total, projection.invalid)
 }
 
@@ -178,9 +211,11 @@ async fn publish(handle: Handle, port: u16, outbox: Arc<Outbox>) {
     loop {
         handle.sleep(Duration::from_millis(100)).await;
         if let Some(batch) = outbox.take_batch() {
-            if batch.len() > 0 {
-                let failures = deliver(&handle, port, batch).await;
+            let total = batch.len();
+            if total > 0 {
+                let failures = deliver(&handle, port, batch, &outbox).await;
                 outbox.failed.fetch_add(failures, Ordering::Relaxed);
+                outbox.settled.fetch_add(total, Ordering::Release);
             }
         }
     }

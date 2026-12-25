@@ -51,6 +51,10 @@ def frame(payload):
 def respond(h2, stream, action):
     if action == "stall":
         return
+    if action == "late":
+        # The peer already has the request. Delay only its acknowledgment.
+        time.sleep(0.65)
+        action = b""
     h2.send_headers(stream, [(":status", "200"), ("content-type", "application/grpc")])
     if action == "oversize":
         # Advertising the length alone must be enough to refuse this reply.
@@ -139,7 +143,7 @@ def check(name, actions, expected, code):
         print(f"{name} passed")
 
 
-def check_batch(name, actions, failures, events=BATCH):
+def check_batch(name, actions, failures, events=BATCH, *, deadlines=0):
     with pending_batch(events) as (client, sink, _application, started):
         connection, _ = sink.accept()
         with connection:
@@ -158,6 +162,8 @@ def check_batch(name, actions, failures, events=BATCH):
         counts = samples(client.scrape())
         assert counts["rattle_http_responses_total"] == len(events) + 2
         assert counts["rattle_export_skipped_total"] == 0
+        assert counts["rattle_export_deadlines_total"] == deadlines, (name, counts)
+        assert counts["rattle_export_settled_total"] == len(events) + 2
         # The first connection was deliberately dropped to hold the drain.
         observed = counts["rattle_export_failed_total"] - 1
         assert observed == failures, (name, failures, observed)
@@ -180,6 +186,10 @@ def main():
 
     full = [("/", 204), ("/fail", 503)] * 16
     check_batch("full batch with warnings", [partial(i, 0) for i in range(3)], 0, full)
+
+    delayed = [("/", 204)] * 28
+    check_batch("late metrics acknowledgment", [b"", b"", "late"], 0, delayed)
+    check_batch("missing metrics acknowledgment", [b"", b"", "stall"], 28, delayed, deadlines=1)
 
     # There is one metric with four points. Rejecting two of them is valid.
     check_batch("partial spans and points without retry",
