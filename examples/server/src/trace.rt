@@ -1,0 +1,23 @@
+//! The example accepts trace parents only on its loopback endpoint.
+
+use crate::Exchange;
+use rattle_service::ProvideContext;
+use rattle_trace::Trace;
+
+#[derive(Drop)]
+pub(crate) struct Incoming;
+
+impl ProvideContext<Exchange> for Incoming {
+    type Context = Trace;
+
+    ghost provides = { λ _ _ _. ⊤ };
+
+    #[partial]
+    #[unconfined]
+    fn context(&self, call: &Exchange) -> Trace {
+        match &call.state.outbox {
+            Some(outbox) => Trace::begin(&call.request, outbox.next_id()),
+            None => Trace { active: None },
+        }
+    }
+}

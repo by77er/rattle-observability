@@ -21,9 +21,13 @@ The status stays 503. The histogram counts a 35 ms observation. For a reset, con
 
 The [correlation example](examples/correlation/README.md) uses one slot to hold a sampled completion. It derives a log and span from the same typed context. If the slot is busy, both details are skipped and a loss counter advances. The completion still reaches the recorder. That example uses synthetic IDs. The [HTTP/2 server](examples/server/src/main.rt) can export real outcomes through the [OTLP adapter](export/README.md).
 
+## Carry context through a call
+
+The [job context guide](trace/README.md) shows how to bind a typed request context to a service call. A writer started with ordinary `spawn` inherits the request's active span. A nested operation can explicitly start a child span. The HTTP/2 example bypasses context creation for scrapes, disabled collection and local-only metrics.
+
 ## Build and try it
 
-Use Bazel 9.3.1 and a built [Rattle checkout](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56) at `../ext/rattle/rattle`, with its compiler at `build/rattle`. For a different location, put `common --override_module=rattle=/absolute/path/to/rattle/rattle` in `user.bazelrc`. The [module](MODULE.bazel) pins the example's transport dependencies. Applications that only import the recorder do not need them.
+Use Bazel 9.3.1 and a built [Rattle checkout](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56) at `../ext/rattle/rattle`, with its compiler at `build/rattle`. For a different location, put `common --override_module=rattle=/absolute/path/to/rattle/rattle` in `user.bazelrc`. For this development branch, check out the matching `job-context` branches of `rattle-async` and `rattle-service` in sibling directories. The [module](MODULE.bazel) refers to those checkouts. Applications that only import the recorder do not need them.
 
 ```sh
 bazel build //core:rattle_observability //prometheus:rattle_prometheus
@@ -61,9 +65,9 @@ curl --http2-prior-knowledge http://127.0.0.1:9464/metrics
 
 For each admitted HTTP completion, look for a server span, an `http.response.completed` log and an exemplar on the `rattle.http.sampled.duration` gauge. All three share the same trace and span IDs. The gauge uses microseconds. The local histogram remains in seconds. A scrape does not count or export itself. Resets contribute to local counts and duration only.
 
-The [worker](examples/server/src/publish.rt) prepares random root IDs outside request handling. The server accepts a fixed set of route names and groups unmatched paths under `other`. It does not capture request headers, user input or URLs, and does not propagate a remote parent yet.
+The [worker](examples/server/src/publish.rt) prepares random IDs outside request handling. Each admitted stream takes one at entry. The loopback example continues a valid version 00 `traceparent` with a new local span ID or starts a root. It honors the sampling bit. The server accepts a fixed set of route names and groups unmatched paths under `other`. Only numeric IDs and a sampling decision cross the trace boundary. Raw header text, user input and URLs stay out of the records.
 
-When enabled, the server attempts to capture every completed response. It polls the [32-entry queue](queue/README.md) every 100 ms while idle. It holds at most one additional drained batch. Each batch uses one loopback connection. The worker sends up to 32 completions in three unary RPCs, one per signal, with a 500 ms limit per call. It asks TCP to send small frames promptly on both application and export sockets. It never waits for a network reply inside the application handler. It neither retries nor persists records. A stalled peer can occupy the worker through several deadlines. Terminating the process can discard pending records.
+When enabled, the server attempts to capture every sampled completion. It polls the [32-entry queue](queue/README.md) every 100 ms while idle. It holds at most one additional drained batch. Each batch uses one loopback connection. The worker sends up to 32 completions in three unary RPCs, one per signal, with a 500 ms limit per call. It asks TCP to send small frames promptly on both application and export sockets. It never waits for a network reply inside the application handler. It neither retries nor persists records. A stalled peer can occupy the worker through several deadlines. Terminating the process can discard pending records.
 
 ## What the numbers mean
 
@@ -75,7 +79,7 @@ When enabled, the server attempts to capture every completed response. It polls 
 | `rattle_http_duration_seconds` | Time to completion or reset. Cumulative upper bounds are 1 ms, 10 ms, 100 ms, 1 s and infinity. The sum is printed to six decimal places. |
 | `rattle_http_recorder_full` | Set to one when adding a duration or count would overflow. All counts then freeze together. |
 | `rattle_http_missed_total` | Observations skipped on clock failure or recorder contention. |
-| `rattle_export_skipped_total` | Completed responses omitted before export, including when no detail slot or ID is available. |
+| `rattle_export_skipped_total` | Completed responses lost before export, including when no detail slot or ID is available. Intentional sampling exclusions are separate. |
 | `rattle_export_failed_total` | Upper bound on captured completions missing an acknowledgment for at least one signal. OTLP reports rejection counts without item identities. |
 
 The endpoint serves Prometheus text 0.0.4. There are no request-derived label values. The example listens on loopback, limits concurrent connections to 16 and uses a single runtime worker. A failed attempt to borrow the recorder skips the observation or returns 503 on a scrape. The HTTP/2 driver keeps accepting while a separate task writes the immutable response. The driver has idle and stalled-writer deadlines.
@@ -90,15 +94,19 @@ Use Python 3.11 or later and a virtual environment. Put OpenSSL, Prometheus and 
 python3 -m pip install -r tests/requirements.txt
 bazel build //tests/fixture //examples/server //examples/export //tests/otlp:otlp_fixture
 bazel run //queue/tests
+bazel build //scope:job_scope //trace:rattle_trace
+bazel run //trace/tests
 bazel run //export/tests
 python3 tests/check.py
 python3 tests/lifecycle.py
+python3 tests/contexts.py
 python3 tests/prometheus.py
 python3 tests/wire.py
 python3 tests/peer.py
 python3 tests/collector.py
 python3 tests/live.py
 python3 core/tests/mutations.py
+python3 core/tests/mutations.py --context
 ```
 
 - [HTTP/2 tests](tests/check.py) compare exact application replies with collection enabled and disabled. They also check snapshot isolation, histogram boundaries, an HTTP/2 stream with no receive credit, a canceled scrape and a fresh connection. The fixture is parsed by promtool.
@@ -126,7 +134,7 @@ The public API covers the following Bazel labels, their public Rattle items and 
 | `@rattle_observability//prometheus:rattle_prometheus` | Capture and encode a Prometheus snapshot. |
 | `@rattle_observability//queue:rattle_queue` | Buffer a bounded batch of sampled completions. |
 
-Requiring more of a caller or promising less in a contract breaks compatibility. The experimental OTLP adapter, generated bindings, example server, tests and tools may change in any release.
+Requiring more of a caller or promising less in a contract breaks compatibility. The context fields and contracts in this development branch require a minor release before publication. The experimental job adapter, HTTP trace support, OTLP adapter, generated bindings, example server, tests and tools may change in any release.
 
 ## License and sources
 

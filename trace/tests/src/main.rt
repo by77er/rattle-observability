@@ -1,0 +1,84 @@
+//! A generic service can start a job during call or after a suspension.
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use job_scope::JobLayer;
+use rattle_async::{Handle, Runtime, context, yield_now};
+use rattle_h2::{Field, Request};
+use rattle_queue::Context;
+use rattle_service::{Layer, Service, WithContext};
+use rattle_trace::{Trace, outgoing, traceparent};
+use std::future::Future;
+
+fn field(name: &[u8], value: &[u8]) -> Field {
+    Field { name: name.to_vec(), value: value.to_vec() }
+}
+
+#[derive(Drop)]
+struct Caller {
+    handle: Handle,
+}
+
+impl Service<u64> for Caller {
+    type Response = Vec<Field>;
+    type Error = ();
+
+    ghost accepts = { λ _ _. ⊤ };
+    ghost answers = { λ _ _ _. ⊤ };
+
+    fn call(&self, id: u64) -> impl Future<Output = Result<Vec<Field>, ()>> + Drop + Send {
+        let child = self.handle.spawn_any(identify());
+        async move {
+            assert!(child.await.unwrap() == id);
+            yield_now().await;
+            assert!(Trace::current().unwrap().span_id == id);
+            Ok(outgoing(vec![
+                field(b":method", b"GET"),
+                field(b"traceparent", b"stale"),
+                field(b"traceparent", b"duplicate"),
+                field(b"tracestate", b"private"),
+                field(b"baggage", b"private"),
+            ]))
+        }
+    }
+}
+
+async fn identify() -> u64 {
+    yield_now().await;
+    Trace::current().unwrap().span_id
+}
+
+async fn exercise(handle: Handle) {
+    let service = JobLayer.layer(Caller { handle });
+    for sampled in [true, false] {
+        let parent = Context::remote(0, 0xf1, 2, sampled).unwrap();
+        let active = parent.child(3).unwrap();
+        let call = WithContext { request: 3u64, context: Trace { active: Some(active) } };
+        let pending = service.call(call);
+        assert!(Trace::current().is_none());
+        let fields = pending.await.unwrap();
+        assert!(Trace::current().is_none());
+        assert!(fields.len() == 2 && fields[0].name == b":method".to_vec());
+        assert!(fields[1].name == b"traceparent".to_vec());
+        if sampled {
+            assert!(fields[1].value == b"00-000000000000000000000000000000f1-0000000000000003-01".to_vec());
+        } else {
+            assert!(fields[1].value == b"00-000000000000000000000000000000f1-0000000000000003-00".to_vec());
+        }
+        let fresh = Context::new(4, 5, 6);
+        let next = Trace::begin(&Request { fields }, fresh).active.unwrap();
+        assert!(next.trace_high == 0 && next.trace_low == 0xf1);
+        assert!(next.parent_span_id == 3 && next.span_id == 6 && next.sampled == sampled);
+        let old = traceparent(active);
+        assert!(outgoing(vec![old]).is_empty());
+        let detached = context::detached(async { Trace::current() });
+        assert!(context::scope(Trace { active: Some(active) }, detached).await.is_none());
+    }
+}
+
+fn main() {
+    let runtime = Runtime::new(2).unwrap();
+    let handle = runtime.handle().clone();
+    runtime.run(exercise(handle)).unwrap();
+}

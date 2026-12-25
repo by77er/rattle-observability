@@ -4,22 +4,27 @@
 
 mod publish;
 mod socket;
+mod trace;
 
 use export_transport::Socket;
+use job_scope::JobLayer;
 use publish::Outbox;
-use rattle_queue::Route;
-
 use rattle_async::net::TcpStream;
 use rattle_async::{Handle, Runtime};
 use rattle_h2::{Field, Patience, Request, Reset, Response, Server};
 use rattle_observability::{Responses, Stream};
 use rattle_prometheus::{CONTENT_TYPE, Snapshot};
+use rattle_queue::{Context, Route};
+use rattle_service::{ContextLayer, Layer, Service, Stack};
+use rattle_trace::Trace;
 use socket::Ticks;
+use std::future::{self, Future};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use std::{env, io, println};
+use trace::Incoming;
 
 /// One worker owns the recorder. Never hold its guard across formatting, I/O or suspension.
 #[derive(Drop)]
@@ -61,6 +66,7 @@ struct Pending {
     began: Instant,
     route: Route,
     status: Option<u16>,
+    trace: Option<Context>,
 }
 
 impl Pending {
@@ -80,7 +86,7 @@ impl Pending {
             Some(b"/stream") => Route::Stream,
             _ => Route::Other,
         };
-        Some(Pending { state: state.clone(), began, route, status: None })
+        Some(Pending { state: state.clone(), began, route, status: None, trace: None })
     }
 
     /// Consume the guard after the writer returns. A dropped future skips this step.
@@ -90,6 +96,11 @@ impl Pending {
         if let Some(mut guard) = pending {
             if result.is_ok() {
                 guard.status = Some(status);
+                // A writer may have resumed on a different worker. Capture its
+                // inherited IDs while the job is still active, before Drop.
+                if guard.state.outbox.is_some() {
+                    guard.trace = Trace::current();
+                }
             }
         }
     }
@@ -114,7 +125,7 @@ impl Drop for Pending {
                 counts.finish(stream, status, elapsed);
                 drop(counts);
                 if let Some(outbox) = &self.state.outbox {
-                    outbox.record(self.route, status, elapsed, end);
+                    outbox.record(self.trace, self.route, status, elapsed, end);
                 }
             }
             None => counts.reset(stream, elapsed),
@@ -199,6 +210,34 @@ fn metrics(handle: &Handle, state: &State, request: Request, response: Response)
     let _task = handle.spawn(scrape(response, snapshot, missed, skipped, failed));
 }
 
+#[derive(Drop)]
+struct Exchange {
+    state: Arc<State>,
+    request: Request,
+    response: Response,
+}
+
+#[derive(Drop)]
+struct Dispatch {
+    handle: Handle,
+}
+
+impl Service<Exchange> for Dispatch {
+    type Response = ();
+    type Error = ();
+
+    ghost accepts = { λ _ _. ⊤ };
+    ghost answers = { λ _ _ _. ⊤ };
+
+    #[partial]
+    #[unconfined]
+    fn call(&self, call: Exchange) -> impl Future<Output = Result<(), ()>> + Drop + Send {
+        let Exchange { state, request, response } = call;
+        respond(&self.handle, &state, request, response);
+        future::ready(Ok(()))
+    }
+}
+
 #[partial]
 #[unconfined]
 async fn talk(handle: Handle, stream: TcpStream, connection: Connection) {
@@ -208,9 +247,18 @@ async fn talk(handle: Handle, stream: TcpStream, connection: Connection) {
         .idle(5_000)
         .stalled(3_000, stalls);
 
+    let service = Stack {
+        outer: ContextLayer { provider: Incoming },
+        inner: JobLayer,
+    }.layer(Dispatch { handle: handle.clone() });
+
     while let Some(Ok((request, _body, response))) = server.accept().await {
         match request.get(b":path") {
             Some(b"/metrics") => metrics(&handle, &connection.0, request, response),
+            _ if connection.0.outbox.is_some() => {
+                let call = Exchange { state: connection.0.clone(), request, response };
+                let _ = service.call(call).await;
+            }
             _ => respond(&handle, &connection.0, request, response),
         }
     }

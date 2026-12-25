@@ -24,12 +24,11 @@ git_override(
     commit = "ae14c39e2d4f3d3bde0e6ab04fcce929b25b9eb4",  # v0.1.0
 )
 
-# Only the examples and tests use this runtime. For a checkout of it, pass --override_module=rattle_async=PATH.
+# The job adapter uses the companion job-context branches until those APIs are released.
 bazel_dep(name = "rattle_async", version = "0.1.0", dev_dependency = True)
-git_override(
+local_path_override(
     module_name = "rattle_async",
-    remote = "https://github.com/by77er/rattle-async.git",
-    commit = "f83a0799c31852a0fa9e25f977e0813e7981b568",  # main, before 0.2.0
+    path = "../rattle-async",
 )
 
 # rules_rust reads only the root module's settings, so a module that uses this one needs these too. They are Rattle's
@@ -61,10 +60,9 @@ git_override(
     commit = "7e45c8bda6535d6007cb26641955e6298ac741aa",
 )
 bazel_dep(name = "rattle_service", version = "0.1.0", dev_dependency = True)
-git_override(
+local_path_override(
     module_name = "rattle_service",
-    remote = "https://github.com/by77er/rattle-service.git",
-    commit = "f86928c4741c59a4b781b893d7dea9b27965756a",
+    path = "../rattle-service",
 )
 
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")

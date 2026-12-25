@@ -2,7 +2,7 @@
 //! The background task supplies fresh IDs and owns all network and encoding work.
 
 use export_transport::{Clock, Socket};
-use rattle_async::Handle;
+use rattle_async::{Handle, context};
 use rattle_export::{Exporter, Requests};
 use rattle_grpc::client::Channel;
 use rattle_h2::client;
@@ -74,21 +74,45 @@ impl Outbox {
             skipped: AtomicUsize::new(0),
             failed: AtomicUsize::new(0),
         });
-        let _worker = handle.spawn(publish(handle.clone(), port, outbox.clone()));
+        let _worker = handle.spawn(context::detached(publish(handle.clone(), port, outbox.clone())));
         outbox
     }
 
     #[partial]
     #[unconfined]
-    pub(crate) fn record(&self, route: Route, status: u16, elapsed_us: u64, end: Instant) {
-        if !self.offer(route, status, elapsed_us, end) {
-            self.skipped.fetch_add(1, Ordering::Relaxed);
+    pub(crate) fn next_id(&self) -> Option<Context> {
+        let Ok(mut buffer) = self.buffer.try_lock() else {
+            return None;
+        };
+        let index = buffer.used;
+        if index == CAPACITY {
+            return None;
         }
+        buffer.used += 1;
+        buffer.ids[index]
     }
 
     #[partial]
     #[unconfined]
-    fn offer(&self, route: Route, status: u16, elapsed_us: u64, end: Instant) -> bool {
+    pub(crate) fn record(
+        &self,
+        trace: Option<Context>,
+        route: Route,
+        status: u16,
+        elapsed_us: u64,
+        end: Instant,
+    ) {
+        if let Some(context) = trace {
+            if !context.sampled || self.offer(context, route, status, elapsed_us, end) {
+                return;
+            }
+        }
+        self.skipped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[partial]
+    #[unconfined]
+    fn offer(&self, context: Context, route: Route, status: u16, elapsed_us: u64, end: Instant) -> bool {
         let Some((start, epoch)) = self.anchor else {
             return false;
         };
@@ -99,14 +123,6 @@ impl Outbox {
         let Ok(mut buffer) = self.buffer.try_lock() else {
             return false;
         };
-        let index = buffer.used;
-        if index >= CAPACITY {
-            return false;
-        }
-        buffer.used += 1;
-        let Some(context) = buffer.ids[index] else {
-            return false;
-        };
         let event = Completion { context, route, status, elapsed_us, end_unix_nano: timestamp as u64 };
         buffer.queue.push(event)
     }
@@ -114,9 +130,13 @@ impl Outbox {
     #[partial]
     #[unconfined]
     fn take_batch(&self) -> Option<Batch> {
-        if self.buffer.try_lock().ok()?.used == 0 {
+        // An old stream can finish after its admission pool was refilled.
+        // A cancelled or unsampled stream can use an ID without queuing a record.
+        let pending = self.buffer.try_lock().ok()?;
+        if pending.used == 0 && pending.queue.len() == 0 {
             return None;
         }
+        drop(pending);
         let ids = fresh_ids();
         let mut buffer = self.buffer.try_lock().ok()?;
         buffer.ids = ids;

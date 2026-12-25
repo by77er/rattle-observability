@@ -60,7 +60,10 @@ impl Samples {
 
     fn append(&mut self, event: &Completion) {
         let context = event.context;
-        if context.span_id == 0 || (context.trace_high == 0 && context.trace_low == 0) {
+        if !context.sampled || context.span_id == 0 || context.span_id == context.parent_span_id {
+            return;
+        }
+        if context.trace_high == 0 && context.trace_low == 0 {
             return;
         }
         let Some(start) = start_time(event.status, event.elapsed_us, event.end_unix_nano) else {
@@ -155,6 +158,10 @@ impl<'a> Sample<'a> {
         let mut span = Span::new();
         span.trace_id = self.trace_id.clone();
         span.span_id = self.span_id.clone();
+        let parent = self.event.context.parent_span_id;
+        if parent != 0 {
+            span.parent_span_id = parent.to_be_bytes().to_vec();
+        }
         span.flags = 1; // Sampled.
         span.kind = 2; // SERVER.
         span.name = self.route.to_string();

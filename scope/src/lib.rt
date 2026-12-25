@@ -1,0 +1,45 @@
+//! Bind a service context to this call and the jobs the call starts.
+//! Neither the context nor the request needs to know the other one's type.
+
+use rattle_async::context;
+use rattle_service::{Layer, Service, WithContext};
+use std::any::Any;
+use std::future::Future;
+
+#[derive(Drop)]
+pub struct JobLayer;
+
+impl<S> Layer<S> for JobLayer {
+    type Service = InJob<S>;
+
+    ghost wraps = { λ _ inner made. made.inner ≡ inner };
+
+    fn layer(self, inner: S) -> InJob<S> {
+        InJob { inner }
+    }
+}
+
+#[derive(Drop)]
+pub struct InJob<S> {
+    pub inner: S,
+}
+
+impl<Request, C, S> Service<WithContext<Request, C>> for InJob<S>
+where
+    C: Any + Copy + Send + Sync,
+    S: Service<Request>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+
+    ghost accepts = { λ self call. S-Service.accepts self.inner call.request };
+    ghost answers = { λ self call result. S-Service.answers self.inner call.request result };
+
+    #[partial]
+    #[unconfined]
+    fn call(&self, call: WithContext<Request, C>) -> impl Future<Output = Result<S::Response, S::Error>> + Drop + Send {
+        let WithContext { request, context } = call;
+        // A service may start a task before it even returns its future.
+        context::scope_call(context, || self.inner.call(request))
+    }
+}

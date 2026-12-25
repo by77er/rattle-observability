@@ -1,0 +1,113 @@
+//! Trace Context version 00 at the HTTP boundary. Only numeric IDs and the
+//! sampling bit travel with a job. No header storage survives admission.
+
+use rattle_async::context;
+use rattle_h2::{Field, Request};
+use rattle_queue::Context;
+use std::vec::Vec;
+
+/// The runtime keeps a copy. Completion authority stays with the stream guard.
+#[derive(Drop, Clone, Copy)]
+pub struct Trace {
+    pub active: Option<Context>,
+}
+
+impl Trace {
+    /// Bind the inbound trace to a fresh local span. Call this only for peers
+    /// whose sampling decision the server is willing to honor.
+    #[partial]
+    #[unconfined]
+    pub fn begin(request: &Request, fresh: Option<Context>) -> Trace {
+        Trace { active: start(request, fresh) }
+    }
+
+    /// An event gets the active IDs when it is recorded, even after a task handoff.
+    #[partial]
+    #[unconfined]
+    pub fn current() -> Option<Context> {
+        context::current::<Trace>()?.active
+    }
+}
+
+/// Prepare one outbound request for a trusted peer. Never forward a caller's
+/// stale trace fields or baggage. The active client span becomes the parent.
+#[partial]
+#[unconfined]
+pub fn outgoing(fields: Vec<Field>) -> Vec<Field> {
+    let mut request = Vec::new();
+    for field in fields {
+        let name = &field.name[..];
+        if name != b"traceparent" && name != b"tracestate" && name != b"baggage" {
+            request.push(field);
+        }
+    }
+    if let Some(active) = Trace::current() {
+        request.push(traceparent(active));
+    }
+    request
+}
+
+/// Encode exactly the version 00 fields supported on input.
+#[partial]
+#[unconfined]
+pub fn traceparent(active: Context) -> Field {
+    let flags = if active.sampled { "01" } else { "00" };
+    let value = std::format!(
+        "00-{:016x}{:016x}-{:016x}-{}",
+        active.trace_high, active.trace_low, active.span_id, flags,
+    );
+    Field { name: b"traceparent".to_vec(), value: value.as_bytes().to_vec() }
+}
+
+#[partial]
+#[unconfined]
+fn start(request: &Request, fresh: Option<Context>) -> Option<Context> {
+    let local = fresh?;
+    match incoming(request) {
+        Some(parent) => parent.child(local.span_id),
+        None => Some(local),
+    }
+}
+
+#[partial]
+#[unconfined]
+fn incoming(request: &Request) -> Option<Context> {
+    let mut value = None;
+    for field in &request.fields {
+        if field.name[..] == *b"traceparent" {
+            if value.is_some() {
+                return None;
+            }
+            value = Some(&field.value[..]);
+        }
+    }
+    parse(value?)
+}
+
+#[partial]
+#[unconfined]
+fn parse(value: &[u8]) -> Option<Context> {
+    if value.len() != 55 || value[..3] != *b"00-" || value[35] != b'-' || value[52] != b'-' {
+        return None;
+    }
+    let high = hex(&value[3..19])?;
+    let low = hex(&value[19..35])?;
+    let span = hex(&value[36..52])?;
+    let flags = hex(&value[53..55])?;
+    Context::remote(high, low, span, flags & 1 == 1)
+}
+
+#[partial]
+#[unconfined]
+fn hex(bytes: &[u8]) -> Option<u64> {
+    let mut value = 0u64;
+    for &byte in bytes {
+        let digit = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            _ => return None,
+        };
+        value = (value << 4) | digit as u64;
+    }
+    Some(value)
+}
