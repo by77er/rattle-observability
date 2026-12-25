@@ -163,7 +163,24 @@ def accounting(client, mode):
     expected = 0 if mode == "disabled" else REQUESTS
     assert values["rattle_http_responses_total"] == expected
     assert values["rattle_http_missed_total"] == values["rattle_http_resets_total"] == 0
-    return int(values["rattle_export_skipped_total"]), int(values["rattle_export_failed_total"])
+    return values
+
+
+def wait_for_delivery(client, mode, folder, expected):
+    # A file can contain a full batch before the exporter has received its
+    # final gRPC trailers. Wait for both ends before stopping the process.
+    deadline = time.monotonic() + 16
+    while True:
+        counts = accounting(client, mode)
+        settled = counts.get("rattle_export_settled_total")
+        if mode == "collector":
+            assert settled is not None
+        sizes = [len(received(folder, name)[0]) for name in SIGNALS]
+        if settled in (None, expected) and all(size >= expected for size in sizes):
+            return counts
+        if time.monotonic() > deadline:
+            raise TimeoutError((mode, sizes, settled, expected, counts["rattle_export_failed_total"]))
+        time.sleep(0.05)
 
 
 def trial(mode, binary, collector, folder):
@@ -177,22 +194,22 @@ def trial(mode, binary, collector, folder):
                 row = measure(client)
                 row["cpu_ticks"] = cpu_ticks(process.pid) - start
                 row["peak_kib"] = peak_kib(process.pid)
-                skipped, failed = accounting(client, mode)
+                counts = accounting(client, mode)
+                skipped = int(counts["rattle_export_skipped_total"])
                 if mode in ("collector", "reference"):
-                    deadline = time.monotonic() + 16
-                    while any(len(received(folder, name)[0]) < REQUESTS - skipped for name in SIGNALS):
-                        if time.monotonic() > deadline:
-                            sizes = [len(received(folder, key)[0]) for key in SIGNALS]
-                            raise TimeoutError((mode, sizes, accounting(client, mode)))
-                        time.sleep(0.05)
+                    counts = wait_for_delivery(client, mode, folder, REQUESTS - skipped)
                 elif mode == "stalled":
                     deadline = time.monotonic() + 4
-                    while not failed:
+                    while not counts["rattle_export_failed_total"]:
                         if time.monotonic() > deadline:
                             raise TimeoutError("stalled delivery was not reported")
                         time.sleep(0.05)
-                        skipped, failed = accounting(client, mode)
-                row["skipped"], row["failed"] = accounting(client, mode)
+                        counts = accounting(client, mode)
+                row["skipped"] = int(counts["rattle_export_skipped_total"])
+                row["failed"] = int(counts["rattle_export_failed_total"])
+                if "rattle_export_settled_total" in counts:
+                    row["settled"] = int(counts["rattle_export_settled_total"])
+                    row["deadlines"] = int(counts["rattle_export_deadlines_total"])
     if mode in ("collector", "reference"):
         row["batches"] = check_delivery(folder, REQUESTS - skipped)
     return row
@@ -223,6 +240,9 @@ def validate(rows):
         assert len(row["lag_ns"]) == GROUPS and min(row["lag_ns"]) >= 0
         assert 0 <= row["failed"] <= REQUESTS - row["skipped"] <= REQUESTS
         if mode in ("reference", "collector"):
+            if "settled" in row:
+                assert row["settled"] == REQUESTS - row["skipped"]
+                assert row["deadlines"] == 0
             assert row["failed"] == 0
             batches = row["batches"]
             assert set(batches) == set(SIGNALS)

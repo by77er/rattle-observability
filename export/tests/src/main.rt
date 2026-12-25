@@ -55,6 +55,15 @@ fn mapping() {
     assert!(point.exemplars[0].trace_id == log.trace_id);
     assert!(point.exemplars[0].span_id == log.span_id);
 
+    assert!(span.parent_span_id.is_empty());
+    event.context = Context::remote(1, 2, 7, false).unwrap().child(8).unwrap();
+    assert!(Requests::from_completion(&event).is_none());
+    event.context = Context::remote(1, 2, 7, true).unwrap().child(8).unwrap();
+    let continued = Requests::from_completion(&event).unwrap();
+    let child = &continued.trace.resource_spans[0].scope_spans[0].spans[0];
+    assert!(child.parent_span_id == 7u64.to_be_bytes().to_vec());
+    assert!(child.span_id == 8u64.to_be_bytes().to_vec());
+
     event.status = 600;
     assert!(Requests::from_completion(&event).is_none());
     event.status = 99;

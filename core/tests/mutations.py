@@ -1,4 +1,4 @@
-"""Check the recorder's contracts and the linearity of a stream token.
+"""Check recorder contracts, stream token linearity or child context propagation.
 
 Run from a checkout with Python 3 and Bazel. Use a temporary copy so no edit
 or interrupted trial can modify the development sources.
@@ -87,13 +87,37 @@ CASES = [
     ),
 ]
 
+CONTEXT_CASES = [
+    Mutation(
+        "resample a child",
+        "sampled: self.sampled,",
+        "sampled: true,",
+        proof("impl-Context-child"),
+        "returns-clause-valid",
+    ),
+    Mutation(
+        "forget the parent",
+        "parent_span_id: self.span_id,",
+        "parent_span_id: 0,",
+        proof("impl-Context-child"),
+        "returns-clause-valid",
+    ),
+    Mutation(
+        "lose part of the trace ID",
+        "trace_low: self.trace_low,",
+        "trace_low: 0,",
+        proof("impl-Context-child"),
+        "returns-clause-valid",
+    ),
+]
 
-def check(command, workspace, scratch):
+
+def check(command, workspace, scratch, cases):
     source = scratch / "src/lib.rt"
     original = source.read_text()
     subprocess.run(command, cwd=workspace, check=True)
 
-    for case in CASES:
+    for case in cases:
         if original.count(case.original) != 1:
             raise ValueError(f"{case.name} needs one unambiguous edit")
         source.write_text(original.replace(case.original, case.replacement))
@@ -117,19 +141,24 @@ def check(command, workspace, scratch):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cached-stdlib", action="store_true", help="Trust prechecked dependency artifacts")
+    parser.add_argument("--context", action="store_true", help="Check the queue's child context contract")
     options = parser.parse_args()
-    core = Path(__file__).resolve().parents[1]
-    workspace = core.parent
+    workspace = Path(__file__).resolve().parents[2]
+    if options.context:
+        package, target, cases = workspace / "queue", "rattle_queue", CONTEXT_CASES
+    else:
+        package, target, cases = workspace / "core", "rattle_observability", CASES
     with tempfile.TemporaryDirectory(dir=workspace, prefix="recorder_trial_") as folder:
         scratch = Path(folder)
-        shutil.copyfile(core / "BUILD.bazel", scratch / "BUILD.bazel")
+        shutil.copyfile(package / "BUILD.bazel", scratch / "BUILD.bazel")
         for name in ("src", "specs", "proofs"):
-            shutil.copytree(core / name, scratch / name)
+            if (package / name).exists():
+                shutil.copytree(package / name, scratch / name)
         command = [os.environ.get("BAZEL", "bazel"), "run"]
         if options.cached_stdlib:
             command.extend(["--define", "checked=take"])
-        command.append(f"//{scratch.name}:rattle_observability.dev")
-        check(command, workspace, scratch)
+        command.append(f"//{scratch.name}:{target}.dev")
+        check(command, workspace, scratch, cases)
 
 
 if __name__ == "__main__":

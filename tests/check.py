@@ -80,7 +80,7 @@ class Client:
     def flush(self):
         self.connection.sendall(self.h2.data_to_send())
 
-    def request(self, path, method="GET", *, flush=True):
+    def request(self, path, method="GET", *, flush=True, headers=()):
         stream = self.h2.get_next_available_stream_id()
         self.data[stream] = bytearray()
         self.h2.send_headers(stream, [
@@ -88,6 +88,7 @@ class Client:
             (":scheme", "http"),
             (":authority", HOST),
             (":path", path),
+            *headers,
         ], end_stream=True)
         if flush:
             self.flush()

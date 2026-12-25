@@ -9,9 +9,12 @@ rattle_binary(
         "//export/transport:export_transport",
         "//prometheus:rattle_prometheus",
         "//queue:rattle_queue",
+        "//scope:job_scope",
+        "//trace:rattle_trace",
         "@rattle//library/std",
         "@rattle_async//runtime:rattle_async",
         "@rattle_grpc//server:rattle_grpc",
         "@rattle_h2//server:rattle_h2",
+        "@rattle_service//service:rattle_service",
     ],
 )

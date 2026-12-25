@@ -21,7 +21,7 @@ This example returns an upper bound on completions missing an acknowledgment. Th
 
 For an individual response, `Requests::from_completion` runs the same validation and builds the same three requests. Call `Exporter::send` to get a `Report` with independent `trace`, `logs` and `metrics` outcomes. The individual RPC methods remain available.
 
-- The builder rejects zero trace or span IDs, statuses outside 100 through 599 and durations that would overflow the nanosecond conversion or yield a start at or before the Unix epoch. The end time is supplied by the caller. The span start uses the elapsed time measured on a monotonic clock.
+- The builder rejects unsampled input, a span that names itself as parent, zero trace or span IDs, statuses outside 100 through 599 and durations that would overflow the nanosecond conversion or yield a start at or before the Unix epoch. The end time is supplied by the caller. The span start uses the elapsed time measured on a monotonic clock.
 - The resource carries `service.name = rattle-observability`. The server span, completion log and gauge share `http.route` and `http.response.status_code`. The route can only be `/`, `/fail`, `/stream` or `other`. The event contains no request body, raw URL, header or error text.
 - A 5xx sets span status to ERROR and log severity to ERROR. Other statuses leave span status unset and use INFO. The span, log and exemplar reference the same big-endian IDs.
 - `rattle.http.sampled.duration` is a gauge in microseconds. Each sample has one equal-valued exemplar. The local Prometheus histogram measures the full eligible population, including completions for which the detail queue was full. A sampled gauge cannot reconstruct that distribution.

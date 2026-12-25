@@ -12,13 +12,19 @@ The recorder methods have no clock or transport dependency. Rattle's effect rest
 
 ## Capture and delivery
 
-The [queue](queue/src/lib.rt) proves bounded insertion into 32 slots, preservation of the existing prefix, a saturating loss count on a full queue, and transfer of the whole pending batch on drain. In the example, the owner reserves at most one prepared ID per slot before calling `push`. When no IDs remain, the example increments `rattle_export_skipped_total` directly. The queue’s own drop counter is a separate library property.
+The [queue](queue/src/lib.rt) proves bounded insertion into 32 slots, preservation of the existing prefix, a saturating loss count on a full queue, and transfer of the whole pending batch on drain. The example assigns a prepared ID at admission. No completion slot is reserved across an await. If a completed response has no ID, the example increments `rattle_export_skipped_total` directly. The queue’s own drop counter is a separate library property.
 
 The [classifier](export/reply/src/lib.rt) proves how a signed rejection count maps to acceptance, a warning, partial acceptance or an invalid result. It takes the number offered as an input. The network adapter computes the offered count. The policy also proves timestamp admission and the arithmetic for the failure counter. For each batch the increment is the smaller of the batch size and the sum of invalid inputs and the three rejection counts. A failed RPC, oversized request or invalid response charges every valid completion for that signal. A warning with no rejected records counts as success.
 
 Two rejections in different signals might refer to the same completion. OTLP does not identify the rejected items. The bound is conservative, and assumes one span, log and metric point per valid input. The mapping between those inputs and the three requests is tested at runtime. The example adds each increment to a machine-word diagnostic counter that can wrap.
 
 The queue and classifier have their own library checks. The [transport](export/src/lib.rt), [mapping](export/src/capture.rt), clock, generated protobuf code and network tests were exercised through unproved builds. The tests use a 256 KiB encoded request limit and 64 KiB reply limit. They cannot establish a whole-process memory bound. There is no automatic retry, persistence, deduplication or graceful flush on exit.
+
+## Service and job context
+
+The generic [job adapter](scope/src/lib.rt) requires exactly the inner service’s acceptance of the original request. Its answer relation is the inner service’s answer relation. The runtime keeps the snapshot stable across polls and relates each returned value to the inner future. These contracts do not establish the relationship between two thread-local accesses. Tests cover inheritance, isolation and restoration. Treat the explicit service context as authoritative for any safety property.
+
+The [child constructor](queue/src/lib.rt) preserves both trace halves and the sampling bit. It records the immediate parent and refuses a zero or repeated span ID. It cannot establish global uniqueness. The [HTTP tests](tests/contexts.py) exercise propagation while streams overlap, including a refill between admission and completion. The tests decode the actual log, span and exemplar. The HTTP header codec is tested against wire values. Its contracts do not specify the W3C grammar.
 
 ## Negative tests
 
@@ -31,7 +37,7 @@ The queue and classifier have their own library checks. The [transport](export/s
 - The loopback server demonstrates bodyless application replies, streaming replies with trailers, peer cancellation, disconnects and asynchronous scrapes. The adapter holds a pending guard across suspension. It creates and consumes the linear recorder token inside the guard’s drop routine, so one guard per real stream remains a runtime obligation. Its resource limits rely on the pinned runtime and HTTP/2 implementation. A try-lock failure increments a separate machine-word diagnostic counter, which can wrap. This is a diagnostic example, without multi-worker snapshot aggregation or durability.
 - A successful local send cannot establish peer receipt. The tests do not cover streaming RPC trailers or a deadline racing a reset. The recording example must not be used to infer those outcomes.
 - Prometheus text samples are decimal. Prometheus stores floating point samples and may round large integers. The recorder uses integer arithmetic with explicit overflow semantics.
-- The OTLP fixture uses synthetic IDs and timestamps. The live example creates fresh root contexts from nonblocking Linux random reads, without remote propagation. A startup Unix timestamp plus monotonic elapsed time supplies the end time, so subsequent wall-clock adjustments may cause drift. The live test verifies correlation after Collector ingestion, and uses a stalled TCP peer to exercise detail loss. These tests cannot establish downstream persistence or compatibility with compressed gRPC messages.
+- The OTLP fixture uses synthetic IDs and timestamps. The live example accepts one version 00 parent from its loopback peer and uses nonblocking Linux random reads for local IDs. A startup Unix timestamp plus monotonic elapsed time supplies the end time, so subsequent wall-clock adjustments may cause drift. The live test verifies correlation after Collector ingestion, and uses a stalled TCP peer to exercise detail loss. These tests cannot establish downstream persistence or compatibility with compressed gRPC messages.
 
 ## Reproducing the checks
 

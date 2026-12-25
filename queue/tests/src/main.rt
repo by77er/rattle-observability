@@ -14,6 +14,18 @@ fn identities() {
     assert!(largest.trace_high == u64::MAX);
     assert!(largest.trace_low == u64::MAX);
     assert!(largest.span_id == u64::MAX);
+    assert!(largest.sampled && largest.parent_span_id == 0);
+
+    let parent = Context::remote(0, 4, 7, false).unwrap();
+    assert!(parent.child(0).is_none());
+    assert!(parent.child(7).is_none());
+    let child = parent.child(9).unwrap();
+    assert!(child.trace_high == 0 && child.trace_low == 4);
+    assert!(child.parent_span_id == 7 && child.span_id == 9);
+    assert!(!child.sampled);
+    let grandchild = child.child(11).unwrap();
+    assert!(grandchild.parent_span_id == 9);
+    assert!(!grandchild.sampled);
 }
 
 fn event(index: usize) -> Completion {

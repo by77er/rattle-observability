@@ -13,6 +13,10 @@ pub struct Context {
     pub trace_high: u64,
     pub trace_low: u64,
     pub span_id: u64,
+    /// Zero denotes a root. A parent is always distinct from this span.
+    pub parent_span_id: u64,
+    pub sampled: bool,
+    ghost distinct: { parent_span_id ≡ 0 ⊎ (parent_span_id ≡ span_id → ⊥) },
     ghost trace: { 0 < trace_high + trace_low },
     ghost span: { 0 < span_id },
 }
@@ -23,14 +27,61 @@ impl Context {
         ensures invalid { trace_high + trace_low ≡ 0 ⊎ span_id ≡ 0 → result ≡ None }
         ensures valid {
             0 < trace_high + trace_low → 0 < span_id →
-                result ≡ Some (record { trace_high = trace_high; trace_low = trace_low; span_id = span_id })
+                result ≡ Some (record {
+                    trace_high = trace_high; trace_low = trace_low; span_id = span_id;
+                    parent_span_id = 0; sampled = true
+                })
         }
         spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
     {
         if span_id == 0 || (trace_high == 0 && trace_low == 0) {
             return None;
         }
-        Some(Context { trace_high, trace_low, span_id })
+        Some(Context { trace_high, trace_low, span_id, parent_span_id: 0, sampled: true })
+    }
+
+    /// A remote caller supplies the sampling decision. Validate the IDs first.
+    pub fn remote(trace_high: u64, trace_low: u64, span_id: u64, sampled: bool) -> Option<Context>
+        ensures invalid { trace_high + trace_low ≡ 0 ⊎ span_id ≡ 0 → result ≡ None }
+        ensures valid {
+            0 < trace_high + trace_low → 0 < span_id →
+                result ≡ Some (record {
+                    trace_high = trace_high; trace_low = trace_low; span_id = span_id;
+                    parent_span_id = 0; sampled = sampled
+                })
+        }
+        spec { λ run. limited_to (λ _ _ _ _ _. no_effects) this-clauses run }
+    {
+        let mut parent = match Self::new(trace_high, trace_low, span_id) {
+            Some(parent) => parent,
+            None => return None,
+        };
+        parent.sampled = sampled;
+        Some(parent)
+    }
+
+    /// A distinct operation in this trace. Continuing an operation just copies its context.
+    pub fn child(&self, span_id: u64) -> Option<Context>
+        ensures invalid { span_id ≡ 0 ⊎ span_id ≡ self.now.span_id → result ≡ None }
+        ensures valid {
+            0 < span_id → (span_id ≡ self.now.span_id → ⊥) →
+                result ≡ Some (record {
+                    trace_high = self.now.trace_high; trace_low = self.now.trace_low;
+                    span_id = span_id; parent_span_id = self.now.span_id; sampled = self.now.sampled
+                })
+        }
+        spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+    {
+        if span_id == 0 || span_id == self.span_id {
+            return None;
+        }
+        Some(Context {
+            trace_high: self.trace_high,
+            trace_low: self.trace_low,
+            span_id,
+            parent_span_id: self.span_id,
+            sampled: self.sampled,
+        })
     }
 }
 

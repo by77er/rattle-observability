@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "job_scope",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "@rattle//library/std",
+        "@rattle_async//runtime:rattle_async",
+        "@rattle_service//service:rattle_service",
+    ],
+)
