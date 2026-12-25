@@ -160,13 +160,13 @@ fn respond(handle: &Handle, state: &Arc<State>, request: Request, response: Resp
 #[unconfined]
 async fn scrape(response: Response, snapshot: Snapshot, missed: usize, skipped: usize, failed: usize) -> Result<(), Reset> {
     let mut bytes = snapshot.encode();
-    bytes.extend_from_slice(b"# HELP rattle_http_missed_total Observations skipped during contention.\n");
+    bytes.extend_from_slice(b"# HELP rattle_http_missed_total Observations skipped on clock failure or recorder contention.\n");
     bytes.extend_from_slice(b"# TYPE rattle_http_missed_total counter\n");
     bytes.extend_from_slice(std::format!("rattle_http_missed_total {missed}\n").as_bytes());
     bytes.extend_from_slice(b"# HELP rattle_export_skipped_total Completions omitted before export.\n");
     bytes.extend_from_slice(b"# TYPE rattle_export_skipped_total counter\n");
     bytes.extend_from_slice(std::format!("rattle_export_skipped_total {skipped}\n").as_bytes());
-    bytes.extend_from_slice(b"# HELP rattle_export_failed_total Completions without all three acknowledgments.\n");
+    bytes.extend_from_slice(b"# HELP rattle_export_failed_total Upper bound on completions missing one or more export acknowledgments.\n");
     bytes.extend_from_slice(b"# TYPE rattle_export_failed_total counter\n");
     bytes.extend_from_slice(std::format!("rattle_export_failed_total {failed}\n").as_bytes());
     let fields = [
@@ -233,6 +233,8 @@ async fn serve(handle: Handle, port: u16, enabled: bool, collector: Option<u16>)
     });
     loop {
         let (stream, _address) = listener.accept().await?;
+        // Avoid delaying short HTTP/2 replies behind an earlier unacknowledged frame.
+        let _ = stream.get().set_nodelay(true);
         let connection = Connection(state.clone());
         if state.connections.fetch_add(1, Ordering::Relaxed) < 16 {
             let _task = handle.spawn(talk(handle.clone(), stream, connection));

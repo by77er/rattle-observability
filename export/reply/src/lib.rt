@@ -34,3 +34,46 @@ pub fn classify(offered: u64, rejected: i64, warning: bool) -> Reply
         Reply::Accepted
     }
 }
+
+/// A response needs a real HTTP status and a positive start measured in Unix nanoseconds.
+pub fn start_time(status: u16, elapsed_us: u64, end: u64) -> Option<u64>
+    ensures valid {
+        (start : ℕ) → result ≡ Some start →
+            (100 ≤ status) × (status < 600) × (0 < start) × (start + elapsed_us * 1000 ≡ end)
+    }
+    ensures complete {
+        100 ≤ status → status < 600 → elapsed_us * 1000 < end →
+            result ≡ Some (end - elapsed_us * 1000)
+    }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    if status < 100 || status > 599 || elapsed_us > u64::MAX / 1_000 {
+        return None;
+    }
+    let elapsed_ns = elapsed_us * 1_000;
+    if elapsed_ns >= end {
+        return None;
+    }
+    Some(end - elapsed_ns)
+}
+
+fn charge(total: usize, current: usize, extra: usize) -> usize
+    ensures { result ≡ min total (current + extra) }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    if current >= total || extra >= total - current {
+        return total;
+    }
+    current + extra
+}
+
+/// OTLP reports counts only. Assume the rejected sets are disjoint until every event is charged.
+pub fn failure_bound(total: usize, invalid: usize, traces: usize, logs: usize, points: usize) -> usize
+    ensures { result ≡ min total (invalid + traces + logs + points) }
+    ensures bounded { result ≤ total }
+    spec { λ run. limited_to (λ _ _ _ _ _ _. no_effects) this-clauses run }
+{
+    let failed = charge(total, invalid, traces);
+    let failed = charge(total, failed, logs);
+    charge(total, failed, points)
+}

@@ -75,6 +75,23 @@ def read_message(path, message):
     return message.FromString(data[4:])
 
 
+def wait_for_files(folder):
+    files = [folder / f"{name}.pb" for name in SIGNALS]
+    for _ in range(100):
+        if all(path.is_file() and path.stat().st_size for path in files):
+            return
+        time.sleep(0.05)
+    raise TimeoutError("Collector did not flush all three signals")
+
+
+def read_signals(folder):
+    return (
+        read_message(folder / "traces.pb", ExportTraceServiceRequest),
+        read_message(folder / "logs.pb", ExportLogsServiceRequest),
+        read_message(folder / "metrics.pb", ExportMetricsServiceRequest),
+    )
+
+
 def collect(binary, folder):
     port = free_port()
     config = configuration(folder, port)
@@ -82,18 +99,9 @@ def collect(binary, folder):
         wait_for_receiver(process, port)
         output = subprocess.check_output([EXPORTER, str(port)], text=True, timeout=20)
         assert output.splitlines() == ["trace ok", "logs ok", "metrics ok"], output
-        files = [folder / f"{name}.pb" for name in SIGNALS]
-        for _ in range(100):
-            if all(path.is_file() and path.stat().st_size for path in files):
-                break
-            time.sleep(0.05)
-        else:
-            raise TimeoutError("Collector did not flush all three signals")
+        wait_for_files(folder)
 
-    traces = read_message(folder / "traces.pb", ExportTraceServiceRequest)
-    logs = read_message(folder / "logs.pb", ExportLogsServiceRequest)
-    metrics = read_message(folder / "metrics.pb", ExportMetricsServiceRequest)
-    check_signals(traces, logs, metrics)
+    check_signals(*read_signals(folder))
     print("Collector received one span, one log and one cumulative point with a matching exemplar")
 
 

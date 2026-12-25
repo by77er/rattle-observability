@@ -5,7 +5,7 @@
 
 mod capture;
 
-pub use capture::Requests;
+pub use capture::{Projection, Requests};
 
 use otlp::{
     ExportLogsServiceRequest, ExportMetricsServiceRequest, ExportTraceServiceRequest,
@@ -34,6 +34,39 @@ pub enum Outcome {
     TooLarge,
 }
 
+impl Outcome {
+    fn rejected(self, offered: usize) -> usize {
+        match self {
+            Outcome::Answer(Reply::Accepted) | Outcome::Answer(Reply::Warning) => 0,
+            Outcome::Answer(Reply::Partial(count)) => count as usize,
+            Outcome::Answer(Reply::Invalid) | Outcome::Grpc(_) | Outcome::TooLarge => offered,
+        }
+    }
+}
+
+/// Keep signal outcomes distinct even if one of the three calls failed.
+#[derive(Drop)]
+pub struct Report {
+    pub trace: Outcome,
+    pub logs: Outcome,
+    pub metrics: Outcome,
+}
+
+impl Report {
+    /// The peer can reject the same sample in several signals without identifying it.
+    /// Charge up to one failure per original entry, including the locally invalid ones.
+    pub fn failure_bound(self, total: usize, invalid: usize) -> usize {
+        let offered = total.saturating_sub(invalid);
+        otlp_reply::failure_bound(
+            total,
+            invalid,
+            self.trace.rejected(offered),
+            self.logs.rejected(offered),
+            self.metrics.rejected(offered),
+        )
+    }
+}
+
 #[derive(Drop)]
 pub struct Exporter<C> {
     channel: Channel<C>,
@@ -48,6 +81,16 @@ impl<C: Clock + Clone + Drop + Send + Sync + 'static> Exporter<C> {
 
     fn caller(&self) -> Client<Channel<C>> {
         Client::new(self.channel.clone()).with_time(self.timeout)
+    }
+
+    /// Attempt each signal once on the shared channel, even when a previous call failed.
+    #[partial]
+    #[unconfined]
+    pub async fn send(&self, requests: &Requests) -> Report {
+        let trace = self.trace(&requests.trace).await;
+        let logs = self.logs(&requests.logs).await;
+        let metrics = self.metrics(&requests.metrics).await;
+        Report { trace, logs, metrics }
     }
 
     #[partial]

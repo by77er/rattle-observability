@@ -13,7 +13,8 @@ from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import ExportM
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceResponse
 
 from collector import EXPORTER
-from check import HOST
+from check import HOST, samples
+from live import BATCH, check_capture, pending_batch
 from wire import (
     ExportLogsServiceRequest,
     ExportMetricsServiceRequest,
@@ -109,7 +110,7 @@ def serve(connection, actions):
         if outbound:
             connection.sendall(outbound)
     assert len(streams) == len(received) == 3
-    check_signals(
+    return (
         ExportTraceServiceRequest.FromString(received[0]),
         ExportLogsServiceRequest.FromString(received[1]),
         ExportMetricsServiceRequest.FromString(received[2]),
@@ -127,7 +128,7 @@ def check(name, actions, expected, code):
             try:
                 connection, _ = listener.accept()
                 with connection:
-                    serve(connection, actions)
+                    check_signals(*serve(connection, actions))
                 output, errors = child.communicate(timeout=5)
             finally:
                 if child.poll() is None:
@@ -136,6 +137,31 @@ def check(name, actions, expected, code):
         assert output.splitlines() == expected, (name, expected, output, errors)
         assert child.returncode == code, (name, child.returncode)
         print(f"{name} passed")
+
+
+def check_batch(name, actions, failures, events=BATCH):
+    with pending_batch(events) as (client, sink, _application, started):
+        connection, _ = sink.accept()
+        with connection:
+            messages = serve(connection, actions)
+        check_capture(messages, events, started, time.time_ns())
+
+        # The next successful export is a barrier for the previous batch's
+        # failure accounting. Any replay changes the identities or cardinality.
+        next_start = time.time_ns()
+        client.wait(client.request("/"), 204)
+        connection, _ = sink.accept()
+        with connection:
+            following = serve(connection, [b"", b"", b""])
+        check_capture(following, [("/", 204)], next_start, time.time_ns())
+
+        counts = samples(client.scrape())
+        assert counts["rattle_http_responses_total"] == len(events) + 2
+        assert counts["rattle_export_skipped_total"] == 0
+        # The first connection was deliberately dropped to hold the drain.
+        observed = counts["rattle_export_failed_total"] - 1
+        assert observed == failures, (name, failures, observed)
+        print(f"{name} passed, {observed} of {len(events)} counted as failed")
 
 
 def main():
@@ -151,6 +177,19 @@ def main():
     check("oversize, missing trailers and deadline",
           ["oversize", "no-trailers", "stall"],
           ["trace grpc 8", "logs grpc 2", "metrics grpc 4"], 1)
+
+    full = [("/", 204), ("/fail", 503)] * 16
+    check_batch("full batch with warnings", [partial(i, 0) for i in range(3)], 0, full)
+
+    # There is one metric with four points. Rejecting two of them is valid.
+    check_batch("partial spans and points without retry",
+                [partial(0, 1), partial(1, 0), partial(2, 2)], 3)
+    check_batch("overlapping rejections capped at batch size",
+                [partial(0, 3), partial(1, 3), b""], len(BATCH))
+    check_batch("impossible rejection count",
+                [b"", partial(1, len(BATCH) + 1), b""], len(BATCH))
+    check_batch("one RPC unavailable, later signals still attempted",
+                [14, b"", b""], len(BATCH))
 
 
 if __name__ == "__main__":

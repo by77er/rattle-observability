@@ -2,20 +2,24 @@
 
 Use the [adapter](src/lib.rt) from a background worker with a configured gRPC channel. The caller owns the connection task, authentication, clock, pending batches and retry policy. A clone of the channel shares the connection. The adapter adds no workers and holds no global registry.
 
-## Export a sampled response
+## Export a drained batch
 
-After taking a [batch](../queue/README.md) from the owner, pass one `Completion` to [the builder](src/capture.rt). It returns three generated OTLP requests. Allocate and encode them outside the stream owner's critical section.
+Move a [batch](../queue/README.md) out of the recorder before building the requests. The [builder](src/capture.rt) visits at most 32 slots in capture order. A valid completion appends one server span, one log record and one duration point to their respective signals. Each request contains one resource and one scope. All points belong to one gauge. Invalid entries contribute to none of the signals.
 
 ```rattle
+let total = batch.len();
+let projection = Requests::from_batch(&batch);
+let Some(requests) = projection.requests else {
+    return total;
+};
 let exporter = Exporter::new(channel, Duration::from_millis(500));
-if let Some(requests) = Requests::from_completion(&event) {
-    let trace = exporter.trace(&requests.trace).await;
-    let logs = exporter.logs(&requests.logs).await;
-    let metrics = exporter.metrics(&requests.metrics).await;
-}
+let report = exporter.send(&requests).await;
+report.failure_bound(total, projection.invalid)
 ```
 
-The example above names each result to show where the worker decides what to do. The [server worker](../examples/server/src/publish.rt) demonstrates one policy. Failure of an individual RPC does not prevent an attempt to send the other signals.
+This example returns an upper bound on completions missing an acknowledgment. The [server worker](../examples/server/src/publish.rt) builds the projection before opening a socket. Empty and entirely invalid batches make no calls. Each remaining batch uses one connection, one trace request, one logs request and one metrics request. A failed RPC does not suppress later attempts. The next batch opens its own connection.
+
+For an individual response, `Requests::from_completion` runs the same validation and builds the same three requests. Call `Exporter::send` to get a `Report` with independent `trace`, `logs` and `metrics` outcomes. The individual RPC methods remain available.
 
 - The builder rejects zero trace or span IDs, statuses outside 100 through 599 and durations that would overflow the nanosecond conversion or yield a start at or before the Unix epoch. The end time is supplied by the caller. The span start uses the elapsed time measured on a monotonic clock.
 - The resource carries `service.name = rattle-observability`. The server span, completion log and gauge share `http.route` and `http.response.status_code`. The route can only be `/`, `/fail`, `/stream` or `other`. The event contains no request body, raw URL, header or error text.
@@ -39,6 +43,16 @@ A unary call sends one uncompressed protobuf message. Before starting the call t
 
 The count is in spans, log records or data points, including every resource and scope. A histogram with several buckets is still a single point. The [reply classifier](reply/src/lib.rt) checks the signed peer count before converting it to an unsigned number.
 
+### What failed means
+
+OTLP reports counts without identifying the rejected records. Three rejections across different signals could describe one missing completion or three. The worker accumulates a conservative upper bound per batch in `rattle_export_failed_total`.
+
+- Count each locally invalid entry once. Charge a warning or full success zero.
+- For a partial success, charge that signal's rejected count. A malformed reply, oversized request or failed RPC leaves the whole valid portion of that signal unconfirmed.
+- Sum the charges, including local invalid entries, and cap at the original batch size. A connection failure charges the original batch size. No item is replayed.
+
+For example, if one of five entries is invalid, the worker sends four spans, four records and four points. If the peer rejects one span and two points, the upper bound is four. Some rejected items could refer to the same completion. The counter cannot measure unique losses. Samples skipped before admission are counted separately.
+
 ## Exercise one session
 
 Start a local Collector with an unencrypted OTLP/gRPC receiver. From the repository root run
@@ -61,6 +75,8 @@ The other possible statuses are `warning`, `partial N`, `invalid`, `grpc N` and 
 
 ## Verification scope
 
-The total [reply classifier](reply/src/lib.rt) has its own verified library target. Its contracts cover signed bounds, zero counts, warnings and exact partial counts. The [executable checks](tests/src/main.rt) also exercise extreme counts, impossible intervals, field mapping and local oversize refusal for all three signals. The [fault peer](../tests/peer.py) and [Collector test](../tests/collector.py) exercise the real protocol.
+The [policy library](reply/src/lib.rt) has a separate total, effect-limited proof build. Its contracts cover signed count bounds, warnings, exact partial counts, timestamp validity and the capped sum of charges without arithmetic overflow. They take the counts as inputs. The application must provide the correct totals and the transport must extract the correct fields.
 
-The generated bindings, request mapping, channel, runtime and example binaries here were exercised through unproved builds. The classifier proof does not cover the transport or the complete process. The experimental transport targets are marked `manual` so they can be selected explicitly. This workspace pins the development dependencies in [MODULE.bazel](../MODULE.bazel). A different Bazel root using the adapter must also supply the gRPC, service, transport and schema dependencies. The loopback examples provide no TLS, authentication, durable storage or remote delivery guarantee.
+The [executable checks](tests/src/main.rt) cover empty, invalid, mixed and full batches, extreme counts, impossible intervals, ordering, field mapping and refusal of oversized requests. The [fault peer](../tests/peer.py) checks partial success, invalid counts and continuation after a failed RPC. The [live test](../tests/live.py) forwards a multi-record batch to a real Collector and independently decodes each signal. The [CLI test](../tests/collector.py) checks the synthetic one-call fixture.
+
+The generated bindings, request mapping, channel, runtime and example binaries here were exercised through unproved builds. The policy proof does not cover the transport or the complete process. The experimental transport targets are marked `manual` so they can be selected explicitly. This workspace pins the development dependencies in [MODULE.bazel](../MODULE.bazel). A different Bazel root using the adapter must also supply the gRPC, service, transport and schema dependencies. The loopback examples provide no TLS, authentication, durable storage or remote delivery guarantee.

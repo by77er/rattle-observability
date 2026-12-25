@@ -2,7 +2,7 @@
 
 Record HTTP streams in Rattle, serve Prometheus metrics over HTTP/2 and optionally export correlated logs, spans and sampled durations to an OpenTelemetry Collector. The application decides its response. Its stream owner records the outcome. A scraper formats a copy of the counts without holding up the recorder.
 
-This is a research prototype for Rattle on Linux x86-64. The server is for local experiments. It has no authentication or built-in TLS.
+**This is an independent research project for Linux x86-64.** It has no affiliation with Anthropic. Rattle is a research preview. The [verification notes](VERIFICATION.md) describe which contracts have been checked and where testing takes over. The server is for local experiments. It has no authentication or built-in TLS.
 
 ## Record a completion
 
@@ -17,7 +17,7 @@ let snapshot = Snapshot::capture(&counts);
 let bytes = snapshot.encode();
 ```
 
-The status stays 503. The histogram counts a 35 ms observation. For a reset, consume the token with `counts.reset(stream, elapsed_us)` instead. A real driver creates a token when accepting a stream and keeps it with that stream until termination. The [recorder guide](core/README.md) describes the ownership and overflow rules.
+The status stays 503. The histogram counts a 35 ms observation. For a reset, consume the token with `counts.reset(stream, elapsed_us)` instead. In a driver with a linear stream owner, keep the token with the stream until termination. The example server uses a drop guard and creates the token when that guard settles. The [recorder guide](core/README.md) describes the ownership and overflow rules.
 
 The [correlation example](examples/correlation/README.md) uses one slot to hold a sampled completion. It derives a log and span from the same typed context. If the slot is busy, both details are skipped and a loss counter advances. The completion still reaches the recorder. That example uses synthetic IDs. The [HTTP/2 server](examples/server/src/main.rt) can export real outcomes through the [OTLP adapter](export/README.md).
 
@@ -63,7 +63,7 @@ For each admitted HTTP completion, look for a server span, an `http.response.com
 
 The [worker](examples/server/src/publish.rt) prepares random root IDs outside request handling. The server accepts a fixed set of route names and groups unmatched paths under `other`. It does not capture request headers, user input or URLs, and does not propagate a remote parent yet.
 
-When enabled, the server attempts to capture every completed response. It polls the [32-entry queue](queue/README.md) every 100 ms while idle. It holds at most one additional drained batch. Each batch uses one loopback connection. The worker sends one unary RPC per signal per event with a 500 ms limit per call. It never waits for a network reply inside the application handler. It neither retries nor persists records. A stalled peer can occupy the worker through several deadlines. Terminating the process can discard pending records.
+When enabled, the server attempts to capture every completed response. It polls the [32-entry queue](queue/README.md) every 100 ms while idle. It holds at most one additional drained batch. Each batch uses one loopback connection. The worker sends up to 32 completions in three unary RPCs, one per signal, with a 500 ms limit per call. It asks TCP to send small frames promptly on both application and export sockets. It never waits for a network reply inside the application handler. It neither retries nor persists records. A stalled peer can occupy the worker through several deadlines. Terminating the process can discard pending records.
 
 ## What the numbers mean
 
@@ -76,7 +76,7 @@ When enabled, the server attempts to capture every completed response. It polls 
 | `rattle_http_recorder_full` | Set to one when adding a duration or count would overflow. All counts then freeze together. |
 | `rattle_http_missed_total` | Observations skipped on clock failure or recorder contention. |
 | `rattle_export_skipped_total` | Completed responses omitted before export, including when no detail slot or ID is available. |
-| `rattle_export_failed_total` | Captured completions for which at least one signal lacked a successful acknowledgment. |
+| `rattle_export_failed_total` | Upper bound on captured completions missing an acknowledgment for at least one signal. OTLP reports rejection counts without item identities. |
 
 The endpoint serves Prometheus text 0.0.4. There are no request-derived label values. The example listens on loopback, limits concurrent connections to 16 and uses a single runtime worker. A failed attempt to borrow the recorder skips the observation or returns 503 on a scrape. The HTTP/2 driver keeps accepting while a separate task writes the immutable response. The driver has idle and stalled-writer deadlines.
 
@@ -105,11 +105,29 @@ python3 core/tests/mutations.py
 - [Prometheus integration](tests/prometheus.py) starts disposable loopback processes. A temporary TLS relay negotiates only `h2` and passes the bytes unchanged to Rattle. The test checks actual samples through the Prometheus query API. No permanent certificates, configuration or data directory are needed.
 - [Streaming checks](tests/lifecycle.py) hold streams open, finish them out of order, reset one and disconnect another.
 - [Scripted peer tests](tests/peer.py) exercise partial success, warnings, malformed counts, remote errors, an oversized reply, missing status and a stalled RPC on a shared HTTP/2 connection.
-- [Collector checks](tests/collector.py) decode a known fixture after ingestion. The [live test](tests/live.py) checks recovery after connection refusal, real responses, privacy, timestamps, correlation and queue pressure against an unresponsive sink.
+- [Collector checks](tests/collector.py) decode a known fixture after ingestion. The [live test](tests/live.py) checks recovery after a dropped connection, correlation across a four-event batch, privacy, timestamps and queue pressure against an unresponsive sink.
 - [Mutation tests](core/tests/mutations.py) require each deliberate defect to fail with its expected diagnostic.
 
 The optional [OTLP wire fixture](otlp/README.md) generates bindings for all three services and checks the encoded messages with an independent Python decoder. It runs separately from the HTTP/2 example.
 
 For a local timing check run `python3 tests/overhead.py results.jsonl` with a new output filename. Add `--read` to regenerate the summary. The test alternates collection on and off with 1, 16 and 64 outstanding requests per group. By default, the client writes each request separately. Use `--group-write` with a second filename to measure a single client write per group. The timing includes Python client time and does not enable export. Keep the raw results and use a quiet host.
 
-See [verification boundaries](VERIFICATION.md) for the distinction between local proofs and integration tests. The [clock adapter](examples/server/src/socket.rt) is adapted from [rattle-h2](https://github.com/by77er/rattle-h2/blob/561d71ad7a6db7a5c953bd5c53648fc65e52a685/examples/hello/src/main.rt) under its [Apache 2.0 license](examples/server/licenses/rattle-h2.txt).
+For a paced experiment run `python3 tests/load.py load.jsonl` on Linux with `otelcol` on PATH. This compares disabled recording, local recording, live export and a stalled receiver. Add `--reference /path/to/earlier/server` to include a second exporter. See the [measurement notes](tests/LOAD.md) before interpreting results.
+
+## Versioning
+
+Releases follow [semantic versioning](https://semver.org/). The version in [MODULE.bazel](MODULE.bazel) matches the Git tag and GitHub release, starting with `v0.1.0`. While the major version is zero, a minor release can break compatibility. Patch releases are for compatible fixes.
+
+The public API covers the following Bazel labels, their public Rattle items and the contracts on those items.
+
+| Label | Purpose |
+|---|---|
+| `@rattle_observability//core:rattle_observability` | Record completions and resets. |
+| `@rattle_observability//prometheus:rattle_prometheus` | Capture and encode a Prometheus snapshot. |
+| `@rattle_observability//queue:rattle_queue` | Buffer a bounded batch of sampled completions. |
+
+Requiring more of a caller or promising less in a contract breaks compatibility. The experimental OTLP adapter, generated bindings, example server, tests and tools may change in any release.
+
+## Sources and verification
+
+See [verification boundaries](VERIFICATION.md) for the distinction between local proofs and integration tests. The [clock](examples/server/src/socket.rt) and [socket](export/transport/src/lib.rt) adapters are adapted from [rattle-h2](https://github.com/by77er/rattle-h2/blob/561d71ad7a6db7a5c953bd5c53648fc65e52a685/examples/hello/src/main.rt) under its [Apache 2.0 license](examples/server/licenses/rattle-h2.txt).

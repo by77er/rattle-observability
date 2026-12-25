@@ -3,7 +3,7 @@
 
 use export_transport::{Clock, Socket};
 use rattle_async::Handle;
-use rattle_export::{Exporter, Outcome, Reply, Requests};
+use rattle_export::{Exporter, Requests};
 use rattle_grpc::client::Channel;
 use rattle_h2::client;
 use rattle_queue::{Batch, CAPACITY, Completion, Context, Queue, Route};
@@ -125,47 +125,31 @@ impl Outbox {
     }
 }
 
-fn accepted(outcome: Outcome) -> bool {
-    matches!(outcome, Outcome::Answer(Reply::Accepted) | Outcome::Answer(Reply::Warning))
-}
-
-#[partial]
-#[unconfined]
-async fn send(exporter: &Exporter<Clock>, event: Completion) -> bool {
-    let Some(requests) = Requests::from_completion(&event) else {
-        return false;
-    };
-    let trace = accepted(exporter.trace(&requests.trace).await);
-    let logs = accepted(exporter.logs(&requests.logs).await);
-    let metrics = accepted(exporter.metrics(&requests.metrics).await);
-    trace && logs && metrics
-}
-
-/// Use one reusable connection per batch. Every event is attempted at most once.
+/// A batch shares one connection and at most three unary RPCs. Never replay a partial success.
 #[partial]
 #[unconfined]
 async fn deliver(handle: &Handle, port: u16, batch: Batch) -> usize {
+    let total = batch.len();
+    let projection = Requests::from_batch(&batch);
+    let Some(messages) = projection.requests else {
+        return total;
+    };
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let timeout = Duration::from_millis(500);
     let Ok(Ok(stream)) = handle.timeout(timeout, handle.connect(address)).await else {
-        return batch.len();
+        return total;
     };
 
+    // The peer may wait for the rest of a small RPC before answering.
+    let _ = stream.get().set_nodelay(true);
     let (requests, connection) = client::connect(Socket(stream));
     let driver = handle.spawn(connection.run());
     let channel = Channel::new(requests, Clock(handle.clone()), std::format!("127.0.0.1:{port}"));
     let exporter = Exporter::new(channel, timeout);
 
-    let mut failed = 0;
-    for index in 0..batch.len() {
-        if let Some(event) = batch.get(index) {
-            if !send(&exporter, event).await {
-                failed += 1;
-            }
-        }
-    }
+    let report = exporter.send(&messages).await;
     driver.cancel();
-    failed
+    report.failure_bound(total, projection.invalid)
 }
 
 #[partial]

@@ -54,6 +54,8 @@ async fn send(handle: Handle, port: u16, timeout: Duration) -> bool {
         Ok(Err(_)) => return failed_to_connect(Code::Unavailable),
         Err(_) => return failed_to_connect(Code::DeadlineExceeded),
     };
+    // The peer may wait for the rest of a small RPC before answering.
+    let _ = stream.get().set_nodelay(true);
     let (requests, connection) = client::connect(Socket(stream));
     let _driver = handle.spawn(connection.run());
     let channel = Channel::new(requests, Clock(handle), std::format!("127.0.0.1:{port}"));

@@ -1,4 +1,4 @@
-//! Project a single sampled response into all three signals after the owner hands off its batch.
+//! Project the valid sampled responses into all three signals after the owner hands off its batch.
 
 use otlp::{
     AnyValue, AnyValue_Value, Exemplar, Exemplar_Value, ExportLogsServiceRequest,
@@ -7,7 +7,8 @@ use otlp::{
     ResourceMetrics, ResourceSpans, ScopeLogs, ScopeMetrics, ScopeSpans, Span, Status,
 };
 use protobuf::message::Message;
-use rattle_queue::{Completion, Route};
+use otlp_reply::start_time;
+use rattle_queue::{Batch, Completion, Route};
 use std::boxed::Box;
 use std::vec::Vec;
 
@@ -18,26 +19,58 @@ pub struct Requests {
     pub metrics: ExportMetricsServiceRequest,
 }
 
+/// Invalid entries are excluded from all three requests and accounted for locally.
+#[derive(Drop)]
+pub struct Projection {
+    pub requests: Option<Requests>,
+    pub invalid: usize,
+}
+
 impl Requests {
-    /// No request strings cross this boundary. Reject an incomplete identity or impossible interval.
     pub fn from_completion(event: &Completion) -> Option<Requests> {
+        let mut samples = Samples::new();
+        samples.append(event);
+        samples.finish()
+    }
+
+    /// Keep the same event order in all three signals. Never send an empty request here.
+    pub fn from_batch(batch: &Batch) -> Projection {
+        let mut samples = Samples::new();
+        for index in 0..batch.len() {
+            if let Some(event) = batch.get(index) {
+                samples.append(&event);
+            }
+        }
+        let invalid = batch.len() - samples.traces.spans.len();
+        Projection { requests: samples.finish(), invalid }
+    }
+}
+
+#[derive(Drop)]
+struct Samples {
+    traces: ScopeSpans,
+    logs: ScopeLogs,
+    durations: Gauge,
+}
+
+impl Samples {
+    fn new() -> Samples {
+        Samples { traces: ScopeSpans::new(), logs: ScopeLogs::new(), durations: Gauge::new() }
+    }
+
+    fn append(&mut self, event: &Completion) {
         let context = event.context;
         if context.span_id == 0 || (context.trace_high == 0 && context.trace_low == 0) {
-            return None;
+            return;
         }
-        if event.status < 100 || event.status > 599 {
-            return None;
-        }
-        let elapsed_ns = event.elapsed_us.checked_mul(1_000)?;
-        if elapsed_ns >= event.end_unix_nano {
-            return None;
-        }
-
+        let Some(start) = start_time(event.status, event.elapsed_us, event.end_unix_nano) else {
+            return;
+        };
         let mut trace_id = context.trace_high.to_be_bytes().to_vec();
         trace_id.extend_from_slice(&context.trace_low.to_be_bytes());
         let item = Sample {
             event,
-            start: event.end_unix_nano - elapsed_ns,
+            start,
             trace_id,
             span_id: context.span_id.to_be_bytes().to_vec(),
             route: match event.route {
@@ -47,7 +80,41 @@ impl Requests {
                 Route::Other => "other",
             },
         };
-        Some(Requests { trace: item.trace(), logs: item.logs(), metrics: item.metrics() })
+        self.traces.spans.push(item.span());
+        self.logs.log_records.push(item.log());
+        self.durations.data_points.push(item.point());
+    }
+
+    fn finish(self) -> Option<Requests> {
+        if self.traces.spans.is_empty() {
+            return None;
+        }
+
+        let mut spans = ResourceSpans::new();
+        spans.resource = Some(resource());
+        spans.scope_spans.push(self.traces);
+        let mut trace = ExportTraceServiceRequest::new();
+        trace.resource_spans.push(spans);
+
+        let mut records = ResourceLogs::new();
+        records.resource = Some(resource());
+        records.scope_logs.push(self.logs);
+        let mut logs = ExportLogsServiceRequest::new();
+        logs.resource_logs.push(records);
+
+        let mut metric = Metric::new();
+        metric.name = "rattle.http.sampled.duration".to_string();
+        metric.unit = "us".to_string();
+        metric.data_ = Some(Metric_Data::Gauge(self.durations));
+        let mut scope = ScopeMetrics::new();
+        scope.metrics.push(metric);
+        let mut points = ResourceMetrics::new();
+        points.resource = Some(resource());
+        points.scope_metrics.push(scope);
+        let mut metrics = ExportMetricsServiceRequest::new();
+        metrics.resource_metrics.push(points);
+
+        Some(Requests { trace, logs, metrics })
     }
 }
 
@@ -84,7 +151,7 @@ impl<'a> Sample<'a> {
         fields
     }
 
-    fn trace(&self) -> ExportTraceServiceRequest {
+    fn span(&self) -> Span {
         let mut span = Span::new();
         span.trace_id = self.trace_id.clone();
         span.span_id = self.span_id.clone();
@@ -99,18 +166,10 @@ impl<'a> Sample<'a> {
             status.code = 2; // ERROR.
             span.status = Some(status);
         }
-
-        let mut scope = ScopeSpans::new();
-        scope.spans.push(span);
-        let mut spans = ResourceSpans::new();
-        spans.resource = Some(resource());
-        spans.scope_spans.push(scope);
-        let mut request = ExportTraceServiceRequest::new();
-        request.resource_spans.push(spans);
-        request
+        span
     }
 
-    fn logs(&self) -> ExportLogsServiceRequest {
+    fn log(&self) -> LogRecord {
         let mut record = LogRecord::new();
         record.trace_id = self.trace_id.clone();
         record.span_id = self.span_id.clone();
@@ -119,19 +178,11 @@ impl<'a> Sample<'a> {
         record.event_name = "http.response.completed".to_string();
         record.severity_number = if self.event.status >= 500 { 17 } else { 9 }; // ERROR or INFO.
         record.attributes = self.attributes();
-
-        let mut scope = ScopeLogs::new();
-        scope.log_records.push(record);
-        let mut logs = ResourceLogs::new();
-        logs.resource = Some(resource());
-        logs.scope_logs.push(scope);
-        let mut request = ExportLogsServiceRequest::new();
-        request.resource_logs.push(logs);
-        request
+        record
     }
 
     /// This is a sampled duration, independent of the complete local response histogram.
-    fn metrics(&self) -> ExportMetricsServiceRequest {
+    fn point(&self) -> NumberDataPoint {
         // The checked conversion to nanoseconds bounds elapsed_us below i64::MAX.
         let duration = self.event.elapsed_us as i64;
         let mut exemplar = Exemplar::new();
@@ -145,21 +196,6 @@ impl<'a> Sample<'a> {
         point.value = Some(NumberDataPoint_Value::AsInt(duration));
         point.attributes = self.attributes();
         point.exemplars.push(exemplar);
-
-        let mut gauge = Gauge::new();
-        gauge.data_points.push(point);
-        let mut metric = Metric::new();
-        metric.name = "rattle.http.sampled.duration".to_string();
-        metric.unit = "us".to_string();
-        metric.data_ = Some(Metric_Data::Gauge(gauge));
-
-        let mut scope = ScopeMetrics::new();
-        scope.metrics.push(metric);
-        let mut metrics = ResourceMetrics::new();
-        metrics.resource = Some(resource());
-        metrics.scope_metrics.push(scope);
-        let mut request = ExportMetricsServiceRequest::new();
-        request.resource_metrics.push(metrics);
-        request
+        point
     }
 }

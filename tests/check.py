@@ -41,9 +41,9 @@ def running(command):
 
 
 @contextmanager
-def server(*options):
+def application(binary, *options):
     port = free_port()
-    with running([ROOT / "bazel-bin/examples/server/server", str(port), *options]) as process:
+    with running([binary, str(port), *options]) as process:
         for _ in range(100):
             if process.poll() is not None:
                 raise RuntimeError(f"server exited with {process.returncode}")
@@ -54,6 +54,12 @@ def server(*options):
                 time.sleep(0.05)
         else:
             raise TimeoutError("server did not listen")
+        yield port, process
+
+
+@contextmanager
+def server(*options):
+    with application(ROOT / "bazel-bin/examples/server/server", *options) as (port, _):
         yield port
 
 
