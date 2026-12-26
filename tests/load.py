@@ -18,10 +18,10 @@ from wire import ExportLogsServiceRequest, ExportMetricsServiceRequest, ExportTr
 
 
 SERVER = ROOT / "bazel-bin/examples/server/server"
-WIDTH = 4
+DEFAULT_WIDTH = 4
+WIDTHS = (DEFAULT_WIDTH, 16)
 GROUPS = 50
 INTERVAL_NS = 25_000_000
-REQUESTS = WIDTH * GROUPS
 MODES = ("disabled", "local", "collector", "stalled")
 MESSAGES = {
     "traces": ExportTraceServiceRequest,
@@ -123,7 +123,7 @@ def peak_kib(pid):
     raise RuntimeError("Linux process high water mark unavailable")
 
 
-def measure(client):
+def measure(client, width):
     # Use the original schedule while earlier replies are pending. If the peer's
     # stream limit is reached, wait for credit and retain the delay in lag_ns.
     origin = time.monotonic_ns()
@@ -132,12 +132,12 @@ def measure(client):
     completed = {}
     while pending or len(issued) < GROUPS:
         limit = client.h2.remote_settings.max_concurrent_streams
-        if len(issued) < GROUPS and len(pending) + WIDTH <= limit:
+        if len(issued) < GROUPS and len(pending) + width <= limit:
             due = origin + len(issued) * INTERVAL_NS
             now = time.monotonic_ns()
             if now >= due:
                 issued.append(now - due)
-                for _ in range(WIDTH):
+                for _ in range(width):
                     stream = client.request("/", flush=False)
                     pending[stream] = now
                 client.flush()
@@ -158,20 +158,20 @@ def measure(client):
     return {"lag_ns": issued, "latency_ns": durations}
 
 
-def accounting(client, mode):
+def accounting(client, mode, requests):
     values = samples(client.scrape())
-    expected = 0 if mode == "disabled" else REQUESTS
+    expected = 0 if mode == "disabled" else requests
     assert values["rattle_http_responses_total"] == expected
     assert values["rattle_http_missed_total"] == values["rattle_http_resets_total"] == 0
     return values
 
 
-def wait_for_delivery(client, mode, folder, expected):
+def wait_for_delivery(client, mode, folder, requests, expected):
     # A file can contain a full batch before the exporter has received its
     # final gRPC trailers. Wait for both ends before stopping the process.
     deadline = time.monotonic() + 16
     while True:
-        counts = accounting(client, mode)
+        counts = accounting(client, mode, requests)
         settled = counts.get("rattle_export_settled_total")
         if mode == "collector":
             assert settled is not None
@@ -183,7 +183,8 @@ def wait_for_delivery(client, mode, folder, expected):
         time.sleep(0.05)
 
 
-def trial(mode, binary, collector, folder):
+def trial(mode, binary, collector, folder, width):
+    requests = width * GROUPS
     with destination(mode, folder, collector) as options:
         with application(binary, *options) as (port, process):
             with socket.create_connection((HOST, port), timeout=5) as connection:
@@ -191,31 +192,31 @@ def trial(mode, binary, collector, folder):
                 client = Client(connection)
                 client.scrape()  # Establish the connection without recording an event.
                 start = cpu_ticks(process.pid)
-                row = measure(client)
+                row = measure(client, width)
                 row["cpu_ticks"] = cpu_ticks(process.pid) - start
                 row["peak_kib"] = peak_kib(process.pid)
-                counts = accounting(client, mode)
+                counts = accounting(client, mode, requests)
                 skipped = int(counts["rattle_export_skipped_total"])
                 if mode in ("collector", "reference"):
-                    counts = wait_for_delivery(client, mode, folder, REQUESTS - skipped)
+                    counts = wait_for_delivery(client, mode, folder, requests, requests - skipped)
                 elif mode == "stalled":
                     deadline = time.monotonic() + 4
                     while not counts["rattle_export_failed_total"]:
                         if time.monotonic() > deadline:
                             raise TimeoutError("stalled delivery was not reported")
                         time.sleep(0.05)
-                        counts = accounting(client, mode)
+                        counts = accounting(client, mode, requests)
                 row["skipped"] = int(counts["rattle_export_skipped_total"])
                 row["failed"] = int(counts["rattle_export_failed_total"])
                 if "rattle_export_settled_total" in counts:
                     row["settled"] = int(counts["rattle_export_settled_total"])
                     row["deadlines"] = int(counts["rattle_export_deadlines_total"])
     if mode in ("collector", "reference"):
-        row["batches"] = check_delivery(folder, REQUESTS - skipped)
+        row["batches"] = check_delivery(folder, requests - skipped)
     return row
 
 
-def experiment(output, reference, collector):
+def experiment(output, reference, collector, width):
     binaries = dict.fromkeys(MODES, SERVER)
     if reference:
         binaries["reference"] = reference.resolve()
@@ -223,31 +224,46 @@ def experiment(output, reference, collector):
         for mode in order:
             binary = binaries[mode]
             with tempfile.TemporaryDirectory() as folder:
-                row = trial(mode, binary, collector, Path(folder))
+                row = trial(mode, binary, collector, Path(folder), width)
             row.update(mode=mode, round=number, sha256=sha256(binary.read_bytes()).hexdigest(),
+                       width=width, groups=GROUPS, interval_ns=INTERVAL_NS,
                        ticks_per_second=os.sysconf("SC_CLK_TCK"))
             print(json.dumps(row), file=output, flush=True)
 
 
-def validate(rows):
+def validate(rows, requested_width=None):
     modes = MODES + ("reference",) if any(row["mode"] == "reference" for row in rows) else MODES
     expected = [(index, mode) for index, order in enumerate(orders(modes), 1) for mode in order]
     if [(row["round"], row["mode"]) for row in rows] != expected:
         raise ValueError("incomplete or out-of-order trials")
+    # Legacy files have no schedule fields and always used four requests per group.
+    width = rows[0].get("width", DEFAULT_WIDTH)
+    if type(width) is not int or width not in WIDTHS:
+        raise ValueError("unsupported group width")
+    if requested_width is not None and width != requested_width:
+        raise ValueError("requested width does not match the experiment")
+    requests = width * GROUPS
+    plan = {"width": width, "groups": GROUPS, "interval_ns": INTERVAL_NS}
+    legacy = not plan.keys() & rows[0].keys()
     for row in rows:
+        if legacy:
+            if plan.keys() & row.keys():
+                raise ValueError("mixed legacy and current trials")
+        elif any(type(row.get(key)) is not int or row[key] != value for key, value in plan.items()):
+            raise ValueError("incomplete or inconsistent trial schedule")
         mode = row["mode"]
-        assert len(row["latency_ns"]) == REQUESTS and min(row["latency_ns"]) > 0
+        assert len(row["latency_ns"]) == requests and min(row["latency_ns"]) > 0
         assert len(row["lag_ns"]) == GROUPS and min(row["lag_ns"]) >= 0
-        assert 0 <= row["failed"] <= REQUESTS - row["skipped"] <= REQUESTS
+        assert 0 <= row["failed"] <= requests - row["skipped"] <= requests
         if mode in ("reference", "collector"):
             if "settled" in row:
-                assert row["settled"] == REQUESTS - row["skipped"]
+                assert row["settled"] == requests - row["skipped"]
                 assert row["deadlines"] == 0
             assert row["failed"] == 0
             batches = row["batches"]
             assert set(batches) == set(SIGNALS)
             for sizes in batches.values():
-                assert sum(sizes) == REQUESTS - row["skipped"]
+                assert sum(sizes) == requests - row["skipped"]
                 assert all(1 <= size <= 32 for size in sizes)
         elif mode == "stalled":
             assert row["failed"] > 0 and row["skipped"] > 0
@@ -256,18 +272,21 @@ def validate(rows):
     for group in (MODES, ("reference",)):
         if len({row["sha256"] for row in rows if row["mode"] in group}) > 1:
             raise ValueError("binary changed during experiment")
-    return modes
+    return modes, width
 
 
-def summarize(path):
+def summarize(path, requested_width=None):
     rows = [json.loads(line) for line in path.read_text().splitlines()]
-    modes = validate(rows)
+    modes, width = validate(rows, requested_width)
+    requests = width * GROUPS
+    print(f"Offered {width * 1e9 / INTERVAL_NS:g} requests/s, {GROUPS} groups of {width}"
+          f" every {INTERVAL_NS / 1e6:g} ms ({requests} requests per trial).")
     print("Per-run medians except the last three columns, which are totals. Times in microseconds.")
     print("Mode       Runs    p50      p99   lag p99   peak KiB   skipped   failed bound  OTLP records")
     for mode in modes:
         trials = [row for row in rows if row["mode"] == mode]
         p50 = median(median(row["latency_ns"]) for row in trials)
-        p99 = median(sorted(row["latency_ns"])[(REQUESTS * 99 + 99) // 100 - 1] for row in trials)
+        p99 = median(sorted(row["latency_ns"])[(requests * 99 + 99) // 100 - 1] for row in trials)
         lag = median(max(row["lag_ns"]) for row in trials)
         rss = median(row["peak_kib"] for row in trials)
         skipped = sum(row["skipped"] for row in trials)
@@ -281,6 +300,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path)
     parser.add_argument("--read", action="store_true")
+    parser.add_argument("--width", type=int, choices=WIDTHS,
+                        help="requests per 25 ms group (default 4, inferred from the file with --read)")
     parser.add_argument("--reference", type=Path, help="previous server binary to run with a healthy Collector")
     parser.add_argument("--collector", default="otelcol")
     args = parser.parse_args()
@@ -288,5 +309,5 @@ if __name__ == "__main__":
         parser.error("assertions must be enabled")
     if not args.read:
         with args.path.open("x") as output:
-            experiment(output, args.reference, args.collector)
-    summarize(args.path)
+            experiment(output, args.reference, args.collector, args.width or DEFAULT_WIDTH)
+    summarize(args.path, args.width)

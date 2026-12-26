@@ -2,7 +2,7 @@
 
 ## Server proof build
 
-The [server target](examples/server/BUILD.bazel) builds with `proved = True`. On December 26, 2026, `bazel build --jobs=1 --define checked=take //examples/server:server` completed the executable verdict. The published server matched `server.verdict` byte for byte. The build checked the application, generated OTLP bindings and project dependencies locally, trusting the pinned cache for Rattle's logic and standard libraries. It added no application axioms.
+The [server target](examples/server/BUILD.bazel) builds with `proved = True`. On December 26, 2026, `bazel build --jobs=1 --define checked=take //examples/server:server` completed the executable verdict. The verified baseline and the optimized build with `o3 = True` and `whole_program = True` each matched their own `server.verdict` byte for byte. The build checked the application, generated OTLP bindings and project dependencies locally, trusting the pinned cache for Rattle's logic and standard libraries. It added no application axioms.
 
 Use `bazel build --define checked=off //examples/server:server` to recheck the upstream libraries as well. This run exceeded the available memory on a 10 GB machine while checking the upstream core theorem. For interactive diagnostics use `bazel run //examples/server:server.dev`. The development target alone cannot establish a verdict.
 
@@ -22,6 +22,8 @@ The recorder methods have no clock or transport dependency. Rattle's effect rest
 
 The [queue](queue/src/lib.rt) proves bounded insertion into 32 slots, preservation of the existing prefix, a saturating loss count on a full queue, and transfer of the whole pending batch on drain. The example assigns a prepared ID at admission. No completion slot is reserved across an await. If a completed response has no ID, the example increments `rattle_export_skipped_total` directly. The queue’s own drop counter is a separate library property.
 
+The [export worker](examples/server/src/publish.rt) uses a total, nonpanicking predicate with an effect limit. It returns true exactly when the queue has at least 32 entries and the supplied failure count is zero. The worker passes the last batch’s failure bound for one wait. It registers at most one waker when the bound is zero and the producer wakes it after releasing the queue lock. A 100 ms timer covers partial batches and a missed registration. Rattle checks the predicate. Timely scheduling, the wiring of the wakeup and receiver delivery remain runtime concerns. The [load tests](tests/LOAD.md) check observed outcomes, including deliberate queue pressure.
+
 The [classifier](export/reply/src/lib.rt) proves how a signed rejection count maps to acceptance, a warning, partial acceptance or an invalid result. It takes the number offered as an input. The network adapter computes the offered count. The policy also proves timestamp admission and the arithmetic for the failure counter. For each batch the increment is the smaller of the batch size and the sum of invalid inputs and the three rejection counts. A failed RPC, oversized request or invalid response charges every valid completion for that signal. A warning with no rejected records counts as success.
 
 Two rejections in different signals might refer to the same completion. OTLP does not identify the rejected items. The bound is conservative, and assumes one span, log and metric point per valid input. The mapping between those inputs and the three requests is tested at runtime. The example adds each increment to a machine-word diagnostic counter that can wrap.
@@ -38,7 +40,7 @@ The [child constructor](queue/src/lib.rt) preserves both trace halves and the sa
 
 ## Negative tests
 
-The [mutation tests](core/tests/mutations.py) first check the unchanged package in an isolated copy. The default suite checks stream ownership, reply preservation, status and bucket boundaries, reset handling, overflow and effects. Use `--context` for child trace propagation, `--server` for a reset returned as a success or a completion counted as a reset, and `--projection` for skipping a valid 503, admitting an invalid status, omitting a log or duplicating a point. Infrastructure, parse and unrelated type errors do not count.
+The [mutation tests](core/tests/mutations.py) first check the unchanged package in an isolated copy. The default suite checks stream ownership, reply preservation, status and bucket boundaries, reset handling, overflow and effects. Use `--context` for child trace propagation and `--projection` for skipping a valid 503, admitting an invalid status, omitting a log or duplicating a point. The `--server` suite tries to return a reset as a success, count a completion as a reset, ignore a full queue, wake below capacity and accelerate after a failure. Infrastructure, parse and unrelated type errors do not count.
 
 ## Runtime boundaries
 
@@ -51,6 +53,6 @@ The [mutation tests](core/tests/mutations.py) first check the unchanged package 
 
 ## Reproducing the checks
 
-Follow the commands in the [README](README.md). The recorded runs used Bazel 9.3.1 with `--define checked=take`, matching [cached upstream artifacts](https://github.com/suryarajendhran/rattle-builds/releases/tag/rattle-3237c1496) and Rattle at `3237c1496bb7566637d2bacf51c67d8c984d4e56`. This trusts those upstream artifacts. The local library checks ran on the source. For an independent check, use the normal commands without the cache flag. The Rattle compiler used here had SHA-256 `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0`.
+Follow the commands in the [README](README.md). The recorded runs used Bazel 9.3.1 with `--define checked=take`, matching [cached upstream artifacts](https://github.com/suryarajendhran/rattle-builds/releases/tag/rattle-3237c1496) and Rattle at `3237c1496bb7566637d2bacf51c67d8c984d4e56`. The upstream `checked.tar.gz` archive had SHA-256 `5e7eba556b6e8ea40790132df99c77328b25a58ea0beb02f2bbf1f9613d0f785`. The cache option trusts those artifacts in Rattle’s `build/checked`. The local library checks ran on the source. For an independent check, use the normal commands without the cache flag. The Rattle compiler used here had SHA-256 `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0`.
 
 Before broader use, test gRPC stream termination, trusted context parsing, compression, multi-worker aggregation and extended outages. Repeat the [paced comparison](tests/LOAD.md) across offered loads on an isolated host. Compare the application replies and measure allocations, wait time, CPU, memory, loss, throughput and tail latency under normal traffic and a stalled sink.
