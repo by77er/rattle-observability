@@ -78,7 +78,7 @@ def contexts(signal, message):
                         yield exemplar
 
 
-def received(folder, signal, *, final=False):
+def received(folder, signal, *, final=False, spans=None):
     path = folder / f"{signal}.pb"
     data = path.read_bytes() if path.exists() else b""
     identities = []
@@ -91,6 +91,9 @@ def received(folder, signal, *, final=False):
             break
         message = MESSAGES[signal].FromString(data[offset + 4:end])
         batch = [(item.trace_id, item.span_id) for item in contexts(signal, message)]
+        if spans is not None and signal == "traces":
+            spans.extend((s.start_time_unix_nano, s.end_time_unix_nano)
+                         for s in contexts(signal, message))
         assert 1 <= len(batch) <= 32
         sizes.append(len(batch))
         identities.extend(batch)
@@ -100,11 +103,11 @@ def received(folder, signal, *, final=False):
     return identities, sizes
 
 
-def check_delivery(folder, expected):
+def check_delivery(folder, expected, *, spans=None):
     batches = {}
     events = []
     for name in SIGNALS:
-        items, batches[name] = received(folder, name, final=True)
+        items, batches[name] = received(folder, name, final=True, spans=spans)
         assert len(items) == len(set(items)) == expected, (name, len(items), expected)
         events.append(set(items))
     assert events[0] == events[1] == events[2]
@@ -123,7 +126,8 @@ def peak_kib(pid):
     raise RuntimeError("Linux process high water mark unavailable")
 
 
-def measure(client, width, *, groups=GROUPS, writes=None):
+def measure(client, width, *, groups=GROUPS, writes=None, interval_ns=INTERVAL_NS,
+            packets=None, one_group=False):
     # Use the original schedule while earlier replies are pending. If the peer's
     # stream limit is reached, wait for credit and retain the delay in lag_ns.
     origin = time.monotonic_ns()
@@ -132,19 +136,27 @@ def measure(client, width, *, groups=GROUPS, writes=None):
     completed = {}
     while pending or len(issued) < groups:
         limit = client.h2.remote_settings.max_concurrent_streams
-        if len(issued) < groups and len(pending) + width <= limit:
-            due = origin + len(issued) * INTERVAL_NS
+        if len(issued) < groups and len(pending) + width <= limit and not (one_group and pending):
+            due = origin + len(issued) * interval_ns
             now = time.monotonic_ns()
             if now >= due:
                 issued.append(now - due)
+                if packets is not None:
+                    packets.start_group()
                 for _ in range(width):
                     stream = client.request("/", flush=False)
                     pending[stream] = now
                 client.flush()
                 if writes is not None:
                     writes.append(time.monotonic_ns() - now)
+                if packets is not None:
+                    packets.sent_group()
                 continue
-            if not select.select([client.connection], [], [], (due - now) / 1e9)[0]:
+            timeout = (due - now) / 1e9
+            if packets is not None:
+                if not packets.readable(timeout):
+                    continue
+            elif not select.select([client.connection], [], [], timeout)[0]:
                 continue
 
         client.receive()
@@ -152,12 +164,18 @@ def measure(client, width, *, groups=GROUPS, writes=None):
         ended = time.monotonic_ns()
         for stream in client.ended.intersection(pending):
             sent = pending.pop(stream)
+            if packets is not None:
+                packets.received(stream)
             if client.wait(stream, 204):
                 raise ValueError("unexpected application body")
             completed[stream] = ended - sent
 
-    durations = [completed[key] for key in sorted(completed)]
-    return {"lag_ns": issued, "latency_ns": durations}
+    streams = sorted(completed)
+    row = {"lag_ns": issued, "latency_ns": [completed[key] for key in streams]}
+    if packets is not None:
+        starts = [origin + i * interval_ns + lag for i, lag in enumerate(issued)]
+        row.update(packets.finish(streams, starts, width))
+    return row
 
 
 def accounting(client, mode, requests):

@@ -136,7 +136,7 @@ For a head-to-head HTTP/2 comparison, [run the benchmark](tests/LOAD.md#http2-co
 
 For a paced experiment run `python3 tests/load.py load.jsonl` on Linux with `otelcol` on PATH. This compares disabled recording, local recording, live export and a stalled receiver. Add `--reference /path/to/earlier/server` to include a second exporter and `--width 16` to increase offered traffic from 160 to 640 requests per second. See the [measurement notes](tests/LOAD.md) before interpreting results.
 
-The [transport measurements](tests/bench/TRANSPORT.md) examine why waiting for a Collector could occupy an entire CPU and whether keeping a connection across batches helps. The example still opens one connection per batch.
+The [transport measurements](tests/bench/TRANSPORT.md) examine why waiting for a Collector could occupy an entire CPU and whether keeping a connection across batches helps. The [follow-up experiments](tests/bench/LATENCY.md) split slow responses into client and transport stages and compare reuse under sustained load. The optional [kernel timing check](tests/timestamps.py) exercises all four stages independently. The example still opens one connection per batch.
 
 ## Versioning
 
