@@ -2,7 +2,10 @@
 
 #![targets("x86_64-linux")]
 
-use otlp::{ExportLogsServiceRequest, ExportMetricsServiceRequest, ExportTraceServiceRequest, Metric_Data};
+use otlp::{
+    Exemplar_Value, ExportLogsServiceRequest, ExportMetricsServiceRequest, ExportTraceServiceRequest,
+    Metric_Data, NumberDataPoint_Value,
+};
 use otlp_reply::{Reply, classify};
 use protobuf::message::Message;
 use rattle_async::Runtime;
@@ -54,6 +57,8 @@ fn mapping() {
     assert!(point.time_unix_nano == log.time_unix_nano);
     assert!(point.exemplars[0].trace_id == log.trace_id);
     assert!(point.exemplars[0].span_id == log.span_id);
+    assert!(matches!(&point.value, Some(NumberDataPoint_Value::AsInt(7))));
+    assert!(matches!(&point.exemplars[0].value, Some(Exemplar_Value::AsInt(7))));
 
     assert!(span.parent_span_id.is_empty());
     event.context = Context::remote(1, 2, 7, false).unwrap().child(8).unwrap();
@@ -74,6 +79,25 @@ fn mapping() {
     event.end_unix_nano = 7_001;
     assert!(Requests::from_completion(&event).is_some());
     event.elapsed_us = u64::MAX;
+    assert!(Requests::from_completion(&event).is_none());
+
+    // The largest encodable duration is still representable by both signed OTLP fields.
+    event.elapsed_us = u64::MAX / 1_000;
+    event.end_unix_nano = u64::MAX;
+    let largest = Requests::from_completion(&event).unwrap();
+    let metric = &largest.metrics.resource_metrics[0].scope_metrics[0].metrics[0];
+    let Some(Metric_Data::Gauge(gauge)) = &metric.data_ else {
+        panic!("expected the maximum duration");
+    };
+    let point = &gauge.data_points[0];
+    let Some(NumberDataPoint_Value::AsInt(value)) = &point.value else {
+        panic!("expected an integer point");
+    };
+    let Some(Exemplar_Value::AsInt(exemplar)) = &point.exemplars[0].value else {
+        panic!("expected an integer exemplar");
+    };
+    assert!(*value == (u64::MAX / 1_000) as i64 && *exemplar == *value);
+    event.elapsed_us += 1;
     assert!(Requests::from_completion(&event).is_none());
 }
 
@@ -145,6 +169,20 @@ fn batches() {
     let full = Requests::from_batch(&queue.drain());
     assert!(full.invalid == 0);
     expect_samples(&full.requests.unwrap(), CAPACITY);
+
+    // Interleave skipped slots through a full batch, including both ends.
+    let mut accepted = 0;
+    for index in 0..CAPACITY {
+        if index == 0 || index == CAPACITY - 1 || index % 3 == 0 {
+            assert!(queue.push(bad_time));
+        } else {
+            assert!(queue.push(sample(accepted)));
+            accepted += 1;
+        }
+    }
+    let sparse = Requests::from_batch(&queue.drain());
+    assert!(sparse.invalid == CAPACITY - accepted);
+    expect_samples(&sparse.requests.unwrap(), accepted);
 }
 
 fn accounting() {

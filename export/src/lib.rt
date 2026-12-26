@@ -55,7 +55,9 @@ pub struct Report {
 impl Report {
     /// The peer can reject the same sample in several signals without identifying it.
     /// Charge up to one failure per original entry, including the locally invalid ones.
-    pub fn failure_bound(self, total: usize, invalid: usize) -> usize {
+    pub fn failure_bound(self, total: usize, invalid: usize) -> usize
+        ensures { result ≤ total }
+    {
         let offered = total.saturating_sub(invalid);
         otlp_reply::failure_bound(
             total,
@@ -79,10 +81,6 @@ impl<C: Clock + Clone + Drop + Send + Sync + 'static> Exporter<C> {
         Exporter { channel: channel.with_most(MAX_REPLY_BYTES), timeout }
     }
 
-    fn caller(&self) -> Client<Channel<C>> {
-        Client::new(self.channel.clone()).with_time(self.timeout)
-    }
-
     /// Attempt each signal once on the shared channel, even when a previous call failed.
     #[partial]
     #[unconfined]
@@ -99,7 +97,8 @@ impl<C: Clock + Clone + Drop + Send + Sync + 'static> Exporter<C> {
         if request.encoded_len() > MAX_REQUEST_BYTES {
             return Outcome::TooLarge;
         }
-        let client = TraceServiceClient { caller: self.caller() };
+        let caller = Client::new(self.channel.clone()).with_time(self.timeout);
+        let client = TraceServiceClient { caller };
         let response = match client.export(request).await {
             Ok(response) => response,
             Err(status) => return Outcome::Grpc(status.code),
@@ -123,7 +122,8 @@ impl<C: Clock + Clone + Drop + Send + Sync + 'static> Exporter<C> {
         if request.encoded_len() > MAX_REQUEST_BYTES {
             return Outcome::TooLarge;
         }
-        let client = LogsServiceClient { caller: self.caller() };
+        let caller = Client::new(self.channel.clone()).with_time(self.timeout);
+        let client = LogsServiceClient { caller };
         let response = match client.export(request).await {
             Ok(response) => response,
             Err(status) => return Outcome::Grpc(status.code),
@@ -147,7 +147,8 @@ impl<C: Clock + Clone + Drop + Send + Sync + 'static> Exporter<C> {
         if request.encoded_len() > MAX_REQUEST_BYTES {
             return Outcome::TooLarge;
         }
-        let client = MetricsServiceClient { caller: self.caller() };
+        let caller = Client::new(self.channel.clone()).with_time(self.timeout);
+        let client = MetricsServiceClient { caller };
         let response = match client.export(request).await {
             Ok(response) => response,
             Err(status) => return Outcome::Grpc(status.code),

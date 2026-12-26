@@ -8,10 +8,12 @@ use rattle_grpc::Code;
 use rattle_grpc::client::Channel;
 use rattle_h2::client;
 use rattle_queue::{Batch, CAPACITY, Completion, Context, Queue, Route};
+use std::future::poll_fn;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::linux::getrandom;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 #[derive(Drop)]
@@ -19,6 +21,7 @@ struct Buffer {
     queue: Queue,
     ids: [Option<Context>; CAPACITY],
     used: usize,
+    waiter: Option<Waker>,
 }
 
 /// One buffer for captures, at most one batch being sent.
@@ -89,7 +92,7 @@ impl Outbox {
     #[partial]
     #[unconfined]
     pub(crate) fn start(handle: Handle, port: u16) -> Arc<Outbox> {
-        let buffer = Buffer { queue: Queue::new(), ids: fresh_ids(), used: 0 };
+        let buffer = Buffer { queue: Queue::new(), ids: fresh_ids(), used: 0, waiter: None };
         let outbox = Arc::new(Outbox {
             buffer: Mutex::new(buffer),
             anchor: anchor(),
@@ -109,10 +112,10 @@ impl Outbox {
             return None;
         };
         let index = buffer.used;
-        if index == CAPACITY {
+        if index >= CAPACITY {
             return None;
         }
-        buffer.used += 1;
+        buffer.used = index + 1;
         buffer.ids[index]
     }
 
@@ -140,15 +143,40 @@ impl Outbox {
         let Some((start, epoch)) = self.anchor else {
             return false;
         };
-        let timestamp = epoch as u128 + end.duration_since(start).as_nanos();
-        if timestamp > u64::MAX as u128 {
+        let Some(timestamp) = timestamp(epoch, end.duration_since(start).as_nanos()) else {
             return false;
-        }
+        };
         let Ok(mut buffer) = self.buffer.try_lock() else {
             return false;
         };
-        let event = Completion { context, route, status, elapsed_us, end_unix_nano: timestamp as u64 };
-        buffer.queue.push(event)
+        let event = Completion { context, route, status, elapsed_us, end_unix_nano: timestamp };
+        let accepted = buffer.queue.push(event);
+        // Only a worker outside the post-failure wait registers a waker.
+        if accepted && ready(buffer.queue.len(), 0) {
+            let waiter = buffer.waiter.take();
+            drop(buffer);
+            if let Some(waker) = waiter {
+                waker.wake();
+            }
+        }
+        accepted
+    }
+
+    /// Check the queue and register its sole consumer under the same lock.
+    /// A missed lock or wake still has the timer as a fallback.
+    #[partial]
+    #[unconfined]
+    fn poll_batch(&self, waker: &Waker, failures: usize) -> Poll<()> {
+        let Ok(mut buffer) = self.buffer.try_lock() else {
+            return Poll::Pending;
+        };
+        if ready(buffer.queue.len(), failures) {
+            return Poll::Ready(());
+        }
+        if failures == 0 {
+            buffer.waiter = Some(waker.clone());
+        }
+        Poll::Pending
     }
 
     #[partial]
@@ -156,7 +184,8 @@ impl Outbox {
     fn take_batch(&self) -> Option<Batch> {
         // An old stream can finish after its admission pool was refilled.
         // A cancelled or unsampled stream can use an ID without queuing a record.
-        let pending = self.buffer.try_lock().ok()?;
+        let mut pending = self.buffer.try_lock().ok()?;
+        pending.waiter = None;
         if pending.used == 0 && pending.queue.len() == 0 {
             return None;
         }
@@ -169,7 +198,34 @@ impl Outbox {
     }
 }
 
-fn deadline(outcome: &Outcome) -> usize {
+/// A full batch can leave immediately. Partial batches wait for the timer.
+/// A failure always leaves the next drain to the timer.
+fn ready(queued: usize, failures: usize) -> bool
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+    ensures busy { 32 ≤ queued → failures ≡ 0 → result ≡ true }
+    ensures sparse { queued < 32 → result ≡ false }
+    ensures failed { 0 < failures → result ≡ false }
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    queued >= CAPACITY && failures == 0
+}
+
+/// The wire timestamp must fit in a u64. Check the available room before adding.
+#[total]
+fn timestamp(epoch: u64, delta: u128) -> Option<u64>
+    ensures fits { epoch + delta < 2 ^ 64 → result ≡ Some (epoch + delta) }
+    ensures overflow { 2 ^ 64 ≤ epoch + delta → result ≡ None }
+{
+    if delta > (u64::MAX - epoch) as u128 {
+        return None;
+    }
+    Some(epoch + delta as u64)
+}
+
+fn deadline(outcome: &Outcome) -> usize
+    ensures { result ≤ 1 }
+{
     match outcome {
         Outcome::Grpc(Code::DeadlineExceeded) => 1,
         _ => 0,
@@ -208,14 +264,18 @@ async fn deliver(handle: &Handle, port: u16, batch: Batch, outbox: &Outbox) -> u
 #[partial]
 #[unconfined]
 async fn publish(handle: Handle, port: u16, outbox: Arc<Outbox>) {
+    let mut previous_failures = 0;
     loop {
-        handle.sleep(Duration::from_millis(100)).await;
+        let wait = poll_fn(|cx| outbox.poll_batch(cx.waker(), previous_failures));
+        let _ = handle.timeout(Duration::from_millis(100), wait).await;
+        previous_failures = 0;
         if let Some(batch) = outbox.take_batch() {
             let total = batch.len();
             if total > 0 {
                 let failures = deliver(&handle, port, batch, &outbox).await;
                 outbox.failed.fetch_add(failures, Ordering::Relaxed);
                 outbox.settled.fetch_add(total, Ordering::Release);
+                previous_failures = failures;
             }
         }
     }

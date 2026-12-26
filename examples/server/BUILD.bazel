@@ -2,7 +2,9 @@ load("@rattle//bazel:rules.bzl", "rattle_binary")
 
 rattle_binary(
     name = "server",
-    proved = False,
+    proved = True,
+    o3 = True,
+    whole_program = True,
     deps = [
         "//core:rattle_observability",
         "//export:rattle_export",

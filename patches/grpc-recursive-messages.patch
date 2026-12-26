@@ -1,0 +1,52 @@
+diff --git a/codegen/model.py b/codegen/model.py
+--- a/codegen/model.py
++++ b/codegen/model.py
+@@ -224,3 +224,6 @@
+             message.ring = {it for it in all_reached[message] if message in all_reached.get(it, ())}
+             for field in message.scalars():
+                 field.boxed = field.shape in ("maybe", "member") and field.item.message in message.ring
++        # Keep cycle membership for boxing. A codec can reach a cycle from outside it.
++        for message, descendants in all_reached.items():
++            message.reaches_ring = any(child.ring for child in descendants)
+diff --git a/codegen/rattle.py b/codegen/rattle.py
+--- a/codegen/rattle.py
++++ b/codegen/rattle.py
+@@ -7,8 +7,8 @@
+ class Code:
+     def __init__(self, library):
+         self.library = library
+-        # A message that holds itself isn't proved to end, only to do what it says if it ends.
+-        self.rings = any(message.ring for message in library.own)
++        # Use per-function termination checks when fields can contain recursive values.
++        self.rings = any(message.reaches_ring for message in library.own)
+
+     # ---- Names
+
+@@ -48,11 +48,16 @@
+         parts = [self.head()]
+         parts += [self.enum(name, enum) for name, enum in self.library.enums]
+         for message in self.library.own:
+-            total = "#[total]\n" if self.rings and not message.ring else ""
+-            parts += [self.oneof(message, field, total) for field in message.fields if field.shape == "oneof"]
+-            parts.append(self.message(message, total))
++            for field in message.fields:
++                if field.shape == "oneof":
++                    recursive = any(it.item.message and it.item.message.reaches_ring for it in field.members)
++                    parts.append(self.oneof(message, field, self.total(recursive)))
++            parts.append(self.message(message, self.total(message.reaches_ring)))
+         parts += [self.service(path, service) for path, service in self.library.services]
+         return "\n".join(parts)
++
++    def total(self, recursive):
++        return "#[total]\n" if self.rings and not recursive else ""
+
+     def head(self):
+         total = "" if self.rings else "#![total]\n"
+@@ -257,6 +262,6 @@
+     ghost wire = {{ specs.{name}-wire }};
+     ghost step = {{ specs.{name}-step }};
+
+-    {total}fn new() -> {name} {{
++    {self.total(False)}fn new() -> {name} {{
+         {name} {{ {', '.join(blanks + ['unknown_fields: vec::Vec::new()'])} }}
+     }}

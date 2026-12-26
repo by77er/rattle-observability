@@ -34,8 +34,11 @@ bazel build //core:rattle_observability //prometheus:rattle_prometheus
 bazel build //queue:rattle_queue //export/reply:otlp_reply
 bazel run //core/tests
 bazel run //examples/correlation
+bazel build --define checked=off //examples/server:server
 bazel run //examples/server -- 9464
 ```
+
+The server builds with `proved = True`. The explicit `checked=off` rechecks Rattle's libraries from source. The [verification notes](VERIFICATION.md#server-proof-build) describe the successful build with the pinned upstream library cache and the scope of the verdict.
 
 Use an HTTP/2 client with prior knowledge of cleartext HTTP/2. In another terminal, issue two requests and a scrape.
 
@@ -67,7 +70,7 @@ For each admitted HTTP completion, look for a server span, an `http.response.com
 
 The [worker](examples/server/src/publish.rt) prepares random IDs outside request handling. Each admitted stream takes one at entry. The loopback example continues a valid version 00 `traceparent` with a new local span ID or starts a root. It honors the sampling bit. The server accepts a fixed set of route names and groups unmatched paths under `other`. Only numeric IDs and a sampling decision cross the trace boundary. Raw header text, user input and URLs stay out of the records.
 
-When enabled, the server attempts to capture every sampled completion. It polls the [32-entry queue](queue/README.md) every 100 ms while idle. It holds at most one additional drained batch. Each batch uses one loopback connection with a 500 ms connection timeout. The worker sends up to 32 completions in three unary RPCs, one per signal, with a one-second deadline per call. It asks TCP to send small frames promptly on both application and export sockets. It never waits for a network reply inside the application handler. It neither retries nor persists records. A stalled peer can occupy the worker through several deadlines. Terminating the process can discard pending records.
+When enabled, the server attempts to capture every sampled completion. The exporter checks its [32-entry queue](queue/README.md) on a 100 ms timer. Filling the queue can wake it early. After a batch reports a failure, it waits for the next timer even if the queue is full. It holds at most one additional drained batch. Each batch uses one loopback connection with a 500 ms connection timeout. The worker sends up to 32 completions in three unary RPCs, one per signal, with a one-second deadline per call. It asks TCP to send small frames promptly on both application and export sockets. It never waits for a network reply inside the application handler. It neither retries nor persists records. A stalled peer can occupy the worker through several deadlines. Terminating the process can discard pending records.
 
 ## What the numbers mean
 
@@ -111,6 +114,8 @@ python3 tests/collector.py
 python3 tests/live.py
 python3 core/tests/mutations.py
 python3 core/tests/mutations.py --context
+python3 core/tests/mutations.py --server
+python3 core/tests/mutations.py --projection
 ```
 
 - [HTTP/2 tests](tests/check.py) compare exact application replies with collection enabled and disabled. They also check snapshot isolation, histogram boundaries, an HTTP/2 stream with no receive credit, a canceled scrape and a fresh connection. The fixture is parsed by promtool.
@@ -124,7 +129,9 @@ The optional [OTLP wire fixture](otlp/README.md) generates bindings for all thre
 
 For a local timing check run `python3 tests/overhead.py results.jsonl` with a new output filename. Add `--read` to regenerate the summary. The test alternates collection on and off with 1, 16 and 64 outstanding requests per group. By default, the client writes each request separately. Use `--group-write` with a second filename to measure a single client write per group. The timing includes Python client time and does not enable export. Keep the raw results and use a quiet host.
 
-For a paced experiment run `python3 tests/load.py load.jsonl` on Linux with `otelcol` on PATH. This compares disabled recording, local recording, live export and a stalled receiver. Add `--reference /path/to/earlier/server` to include a second exporter. See the [measurement notes](tests/LOAD.md) before interpreting results.
+For a head-to-head HTTP/2 comparison, [run the benchmark](tests/LOAD.md#http2-comparison) against the verified baseline and Go with Prometheus. The [results](tests/bench/RESULTS.md) include throughput, client latency, CPU and delivery under queue pressure.
+
+For a paced experiment run `python3 tests/load.py load.jsonl` on Linux with `otelcol` on PATH. This compares disabled recording, local recording, live export and a stalled receiver. Add `--reference /path/to/earlier/server` to include a second exporter and `--width 16` to increase offered traffic from 160 to 640 requests per second. See the [measurement notes](tests/LOAD.md) before interpreting results.
 
 ## Versioning
 

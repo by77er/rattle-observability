@@ -78,7 +78,7 @@ def wait_for_failure(client):
 @contextmanager
 def pending_batch(events):
     # Keep the only exporter occupied with an earlier request while filling
-    # the next batch. This avoids guessing when the periodic drain will run.
+    # the next batch. This avoids guessing when the worker will drain it.
     with socket.socket() as sink:
         sink.bind((HOST, 0))
         sink.listen(4)
@@ -99,7 +99,14 @@ def pending_batch(events):
                         body = client.wait(stream, status)
                         assert body == (b"first\nlast\n" if route == "/stream" else b"")
                     expect_counts(client, 1 + len(events), 0)
+                    closing = time.monotonic()
                 # Closing the first attempt must consume only its own observation.
+                if len(events) == 32:
+                    # Even a full queue waits 100 ms after a failed batch.
+                    # Catch an immediate reconnect, allowing for timer granularity.
+                    readable, _, _ = select.select([sink], [], [], 0.075)
+                    if readable and time.monotonic() - closing < 0.075:
+                        raise AssertionError("full queue bypassed the post-failure wait")
                 wait_for_failure(client)
                 yield client, sink, application, started
 
