@@ -1,0 +1,111 @@
+//! Exercise HTTP/2 reader registration without a scheduler, sockets or timers.
+
+#![targets("x86_64-linux")]
+
+use rattle_h2::client::{self, Answer};
+use rattle_h2::{Body, Field, Reset, Transport, fault};
+use std::future::Future;
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
+
+// The connection stays unpolled. Dropping it is the only source of a reset.
+#[derive(Drop)]
+struct Inert;
+
+impl Transport for Inert {
+    fn poll_read(&mut self, _context: &mut Context<'_>, _buffer: &mut [u8]) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(0))
+    }
+
+    fn poll_write(&mut self, _context: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(bytes.len()))
+    }
+
+    fn poll_flush(&mut self, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(&mut self, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[derive(Drop)]
+struct Count(AtomicUsize);
+
+impl Wake for Count {
+    #[partial]
+    #[unconfined]
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Drop)]
+enum Reader {
+    Headers(Answer),
+    Body(Body),
+}
+
+impl Reader {
+    #[partial]
+    #[unconfined]
+    fn poll(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Reset>> {
+        match self {
+            Reader::Headers(answer) => answer.poll_response(context).map_ok(|_| ()),
+            Reader::Body(body) => body.poll_next(context).map_ok(|_| ()),
+        }
+    }
+}
+
+fn field(name: &[u8], value: &[u8]) -> Field {
+    Field { name: name.to_vec(), value: value.to_vec() }
+}
+
+#[partial]
+#[unconfined]
+fn check(body: bool) {
+    let (requests, connection) = client::connect(Inert);
+    let fields = [
+        field(b":method", b"GET"),
+        field(b":scheme", b"http"),
+        field(b":path", b"/"),
+        field(b":authority", b"localhost"),
+    ];
+    // Opening the first stream needs no peer input. Ignore the sender's wakes.
+    let mut send = std::pin::pin!(requests.send_empty(&fields));
+    let Poll::Ready(Ok(answer)) = send.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+        panic!("could not open stream");
+    };
+    let mut reader = if body { Reader::Body(answer.into_body()) } else { Reader::Headers(answer) };
+    let first = Arc::new(Count(AtomicUsize::new(0)));
+    let second = Arc::new(Count(AtomicUsize::new(0)));
+    let one = Waker::from(first.clone());
+    let two = Waker::from(second.clone());
+    let mut original = Context::from_waker(&one);
+    let mut replacement = Context::from_waker(&two);
+
+    assert!(reader.poll(&mut original).is_pending());
+    assert!(reader.poll(&mut original).is_pending());
+    assert!(first.0.load(Ordering::Relaxed) == 0, "reader woke itself");
+
+    assert!(reader.poll(&mut replacement).is_pending());
+    assert!(reader.poll(&mut replacement).is_pending());
+    assert!(first.0.load(Ordering::Relaxed) == 1, "displaced reader must wake once");
+    assert!(second.0.load(Ordering::Relaxed) == 0, "replacement woke itself");
+
+    drop(connection);
+    assert!(second.0.load(Ordering::Relaxed) == 1, "connection drop must wake the current reader");
+    assert!(reader.poll(&mut replacement) == Poll::Ready(Err(Reset { code: fault::CANCEL })));
+    assert!(first.0.load(Ordering::Relaxed) == 1, "stale reader was woken again");
+    assert!(second.0.load(Ordering::Relaxed) == 1, "completed read woke itself");
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    check(false);
+    check(true);
+}

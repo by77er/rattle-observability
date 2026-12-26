@@ -1,1 +1,4 @@
-exports_files(["grpc-recursive-messages.patch"])
+exports_files([
+    "grpc-recursive-messages.patch",
+    "h2-reader-wake.patch",
+])

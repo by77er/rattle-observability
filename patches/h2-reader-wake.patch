@@ -1,0 +1,111 @@
+diff --git a/server/src/mailbox.rt b/server/src/mailbox.rt
+--- a/server/src/mailbox.rt
++++ b/server/src/mailbox.rt
+@@ -406,14 +406,12 @@
+     #[total]
+     #[never_panics]
+-    pub(crate) fn take_head(&mut self, stream: u32, waker: Waker, wakers: &mut Wakers) -> Head
++    pub(crate) fn take_head(&mut self, stream: u32, reader: &mut Option<Waker>) -> Head
+         ensures { Heads stream result self.old.boxes.list self.new.boxes.list }
+     {
+         let Some(mut one) = self.boxes.take(stream) else {
+-            wakers.add(waker);
+             return Head::Never(CANCEL);
+         };
+         let head = match one.head.take() {
+             Some(fields) => {
+-                wakers.add(waker);
+                 // It may have ended since, with more after the head.
+                 let ends = one.has_ended && one.body.is_empty() && one.trailers.is_none();
+@@ -422,14 +420,11 @@
+             None => match one.reset {
+                 Some(code) => {
+-                    wakers.add(waker);
+                     Head::Never(code)
+                 }
+                 None if one.is_answered => {
+-                    wakers.add(waker);
+                     Head::Never(CANCEL)
+                 }
+                 None => {
+-                    wakers.take(&mut one.reader);
+-                    one.reader = Some(waker);
++                    std::mem::swap(&mut one.reader, reader);
+                     Head::Waits
+                 }
+@@ -445,9 +440,8 @@
+     #[total]
+     #[never_panics]
+-    pub(crate) fn read(&mut self, stream: u32, waker: Waker, wakers: &mut Wakers) -> Part
++    pub(crate) fn read(&mut self, stream: u32, reader: &mut Option<Waker>, wakers: &mut Wakers) -> Part
+         ensures { Reads stream result self.old.boxes.list self.new.boxes.list }
+     {
+         let Some(mut one) = self.boxes.take(stream) else {
+-            wakers.add(waker);
+             return Part::Cut(CANCEL);
+         };
+@@ -456,15 +450,11 @@
+             self.core.consumed(stream, body.len());
+             wakers.take(&mut self.driver);
+-            wakers.add(waker);
+             Part::Taken(body)
+         } else if one.has_ended {
+-            wakers.add(waker);
+             Part::End
+         } else if let Some(code) = one.reset {
+-            wakers.add(waker);
+             Part::Cut(code)
+         } else {
+-            wakers.take(&mut one.reader);
+-            one.reader = Some(waker);
++            std::mem::swap(&mut one.reader, reader);
+             Part::Empty
+         };
+diff --git a/server/src/client.rt b/server/src/client.rt
+--- a/server/src/client.rt
++++ b/server/src/client.rt
+@@ -206,7 +206,17 @@
+     pub fn poll_response(&mut self, context: &mut Context<'_>) -> Poll<Result<Response, Reset>> {
+         let stream = self.body.half.stream;
+-        let waker = context.waker().clone();
+-        match self.body.half.with(|state, wakers| total_if { ⊤ } panics_only_if { ⊥ } { state.take_head(stream, waker, wakers) }) {
+-            Head::Waits => Poll::Pending,
++        let mut reader = Some(context.waker().clone());
++        let spare = &mut reader;
++        match self.body.half.with(|state, _| total_if { ⊤ } panics_only_if { ⊥ } { state.take_head(stream, spare) }) {
++            Head::Waits => {
++                // Compare outside the lock. Waking this task here would immediately
++                // repoll it and replace the same waiter again without new data.
++                if let Some(old) = reader {
++                    if !old.will_wake(context.waker()) {
++                        old.wake();
++                    }
++                }
++                Poll::Pending
++            }
+             Head::Came { fields, ends } => {
+                 self.body.is_empty = ends;
+diff --git a/server/src/request.rt b/server/src/request.rt
+--- a/server/src/request.rt
++++ b/server/src/request.rt
+@@ -142,7 +142,17 @@
+     pub fn poll_next(&self, context: &mut Context<'_>) -> Poll<Result<Option<Vec<u8>>, Reset>> {
+         let stream = self.half.stream;
+-        let waker = context.waker().clone();
+-        match self.half.with(|state, wakers| total_if { ⊤ } panics_only_if { ⊥ } { state.read(stream, waker, wakers) }) {
+-            Part::Empty => Poll::Pending,
++        let mut reader = Some(context.waker().clone());
++        let spare = &mut reader;
++        match self.half.with(|state, wakers| total_if { ⊤ } panics_only_if { ⊥ } { state.read(stream, spare, wakers) }) {
++            Part::Empty => {
++                // Compare outside the lock. Waking this task here would immediately
++                // repoll it and replace the same waiter again without new data.
++                if let Some(old) = reader {
++                    if !old.will_wake(context.waker()) {
++                        old.wake();
++                    }
++                }
++                Poll::Pending
++            }
+             Part::Taken(part) => Poll::Ready(Ok(Some(part))),
+             Part::End => Poll::Ready(Ok(None)),

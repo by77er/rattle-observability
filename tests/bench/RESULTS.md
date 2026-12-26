@@ -1,6 +1,6 @@
 # Observability server benchmarks
 
-These measurements compare the [verified baseline](https://github.com/by77er/rattle-observability/commit/75c73458b283e261292238794c15fae66151504e) with the optimized server in this revision. Both have `proved = True`. The optimized version enables whole-program O3 and lets a full export queue wake its single worker. See the [commands and workload](../LOAD.md#http2-comparison) and [verification scope](../../VERIFICATION.md).
+These measurements compare the [verified baseline](https://github.com/by77er/rattle-observability/commit/75c73458b283e261292238794c15fae66151504e) with the [first optimized server](https://github.com/by77er/rattle-observability/commit/45a93df299532d0c3f2679a5444ac645094cc2c1). Both have `proved = True`. The optimized version enables whole-program O3 and lets a full export queue wake its single worker. See the [commands and workload](../LOAD.md#http2-comparison), [verification scope](../../VERIFICATION.md) and [subsequent transport measurements](TRANSPORT.md).
 
 At 640 offered requests/s, the healthy Collector received matching signals for 99.8% of optimized requests and 50.2% of baseline requests. This used 251 batches versus 127. In the longer HTTP/2 comparison, the optimized server used about 15% less CPU per request at both tested levels of concurrency. The direction of the p99 change varied across experiments.
 

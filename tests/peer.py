@@ -49,6 +49,8 @@ def frame(payload):
 
 
 def respond(h2, stream, action):
+    if callable(action):
+        return action(h2, stream)
     if action == "stall":
         return
     if action == "late":
