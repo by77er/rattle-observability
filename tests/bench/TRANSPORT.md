@@ -1,6 +1,6 @@
 # Collector connections and idle CPU
 
-Keep the [first optimized server](https://github.com/by77er/rattle-observability/commit/251d3aa1bdd0665820da00d91a8e7dd24a8f533a)'s one connection per batch. Apply the [HTTP/2 reader fix](../../patches/h2-reader-wake.patch) to that server. The [connection reuse experiment](https://github.com/by77er/rattle-observability/commit/251bd5bcd97c7aa2fa67290794666e4b0cd967ce) consistently saves connections. Its effect on client latency, server CPU and skipped detail varies across runs.
+This earlier experiment recommended keeping the [first optimized server](https://github.com/by77er/rattle-observability/commit/251d3aa1bdd0665820da00d91a8e7dd24a8f533a)'s one connection per batch. It led to the [HTTP/2 reader fix](../../patches/h2-reader-wake.patch). See the [subsequent sustained trials](LATENCY.md) for the full-batch policy. The [connection reuse experiment](https://github.com/by77er/rattle-observability/commit/251bd5bcd97c7aa2fa67290794666e4b0cd967ce) consistently saves connections. Its effect on client latency, server CPU and skipped detail varies across runs.
 
 ## Why a delayed reply cost CPU
 

@@ -53,10 +53,53 @@ python3 tests/sessions.py "$out/export.jsonl" --read
 
 Each cycle balances server order. Each block holds CPU assignments fixed across variants, then rotates the server, client and Collector roles. The Collector uses `GOMAXPROCS=1`. Add `--modes local export` to check local recording separately. To measure noise, give the same executable two distinct names. Raw rows record each binary's SHA-256. Keep all runs, including those with high scheduling delays.
 
-- CPU and sink columns show median process CPU per offered request. They include the final scrapes and drain through observed settlement and file delivery. `traffic_cpu_ns` stops when the last HTTP response arrives. Sink CPU is zero in local mode.
+- CPU and sink columns show median process CPU per offered request. They include the final scrapes and drain through observed settlement and file delivery. `traffic_cpu_ns` stops after the client assembles timing samples for the completed responses. Sink CPU is zero in local mode.
 - The p99 columns show medians of trial percentiles. Write includes request construction and flush. Post measures from that group's flush through response decoding, subtracting the corresponding write duration from each sample before computing the percentile. It includes client scheduling. Lag measures the delay in starting each group.
 - Opens, trace batches and skipped details are totals. TCP counters cover the entire network namespace. Use a quiet namespace and compare opens with batch counts and local controls. CPU steal ticks from `/proc/stat` apply to each guest CPU, including unrelated tasks.
 - Changes are medians of within-block percentage differences from the first named binary. Parentheses count pairs with a lower value. Replaying the log checks the schedule, CPU assignments, lengths and batch totals. The live run also checks HTTP responses, recorder diagnostics and the three sets of received identities.
+
+## Locating slow responses
+
+The [follow-up trials](bench/LATENCY.md) use the same paced client and delivery checks. On x86-64 Linux with `SO_TIMESTAMPING` and `SOF_TIMESTAMPING_OPT_ID_TCP`, add `--timestamps` to a separate run. This enables software timestamps on the **HTTP application connection** after the warmup scrape. No server changes are needed. Keep an uninstrumented comparison because the extra socket calls can affect client timing.
+
+```sh
+python3 tests/timestamps.py
+python3 tests/sessions.py "$out/timed.jsonl" --timestamps --cpus 5 3 4 --widths 4 \
+  --cycles 3 --groups 120 --server before="$out/before" --server current="$out/after"
+python3 tests/sessions.py "$out/timed.jsonl" --read
+```
+
+The timed stages partition the original latency sample. Each starts where the previous stage ends.
+
+| Column | Interval |
+|---|---|
+| ToTX | Group construction to the kernel timestamp for transmitting the last byte of the group |
+| TX-RX | Transmission to kernel receipt of the packet timestamped on the read completing the response |
+| Read | Kernel receipt to the client's return from `recvmsg` |
+| Decode | Return from `recvmsg` through HTTP/2 processing, any control writes and the quick ACK request |
+
+TX-RX includes loopback, scheduling, server work and output. Read can include the client issuing overdue groups. All completions in one read share a timestamp. An earlier response in that read may have arrived sooner. `mixed_reads` identifies zero-based request indices in reads that completed replies from multiple groups. The client samples the realtime-to-monotonic offset before and after traffic and rejects drift over 50 µs. A missing transmission timestamp fails the trial.
+
+Span is a separate median trial p99 of the admitted spans decoded from the Collector. It measures the server's local interval at microsecond resolution, starting at routing and ending at local settlement. It excludes earlier trace setup, terminal accounting after the end timestamp, later network writes and skipped spans. Span order need not match client order.
+
+The stage columns show medians of independent trial p99s. Do not sum them. The final counts select the slowest 1% of responses in each trial, rounding up, then count which stage was longest for each of those responses. Use the recorded samples to calculate shares of elapsed time.
+
+Use `--one-group` to wait for the previous group's last reply before sending the next group. The original release schedule stays in force, with any delay charged to `lag_ns`. This control removes ambiguity between groups at the cost of a different concurrency pattern. It can still combine multiple responses within the same group. `construct_cpu_ns` records the client thread's CPU time from group construction to entering the socket write. That interval ends before the kernel transmit timestamp.
+
+With both options enabled, export trials with no skips also record `handler_windows_ns`. With just one group outstanding, sorting the delivered spans by start time divides them into groups without assuming a stream order inside each group. ToStart runs from group transmission to the first span start. Active spans the first start to the last end, including any gaps between handlers. ToRX runs from that end to the last kernel arrival. Only trials with these measurements enter the group summary. Its slowest 1% is ranked by group round trip, from TX to final RX.
+
+The server anchors a monotonic clock to Unix time and reconstructs span starts from whole microseconds. The reader rejects group intervals below −50 µs as a clock sanity check. Treat differences of a few microseconds cautiously. Older logs without windows can still be replayed.
+
+## Sustained export
+
+Set `--widths 32` to offer one queue's worth of requests together. `--interval-us` sets the time between groups. The following run offers 3,200 requests/s for about five seconds per trial.
+
+```sh
+python3 tests/sessions.py "$out/full.jsonl" --widths 32 --interval-us 10000 \
+  --groups 500 --cycles 3 --server current="$out/after" --server candidate="$out/candidate"
+```
+
+Supply a verified candidate at the indicated path. HTTP/s includes all groups through the last client completion and the time to assemble the timing arrays, including packet timestamp processing when enabled. Matched/s uses the longer time through the final scrape and observation of all three output files. This includes file parsing and up to one polling interval of 50 ms. The benchmark separately verifies unique matching identities after shutdown. CPU per match divides all measured server or Collector CPU by the number of matched completions. Consider this alongside skipped detail, CPU per offered request, actual HTTP rate, and issue lag. High lag can make a paced client submit several groups together.
 
 ## HTTP/2 comparison
 
