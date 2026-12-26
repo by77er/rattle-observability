@@ -1,7 +1,7 @@
 """Compare export workers on Linux with a real Collector and separate guest CPUs."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 import json
 from math import ceil
@@ -9,9 +9,11 @@ import os
 from pathlib import Path
 import socket
 from statistics import median
+import subprocess
 import tempfile
 import time
 
+import rpc_times
 from check import HOST, Client, application, free_port, running
 from collector import SIGNALS, configuration, wait_for_receiver
 from compare import orders, pinned, process_clock
@@ -33,6 +35,13 @@ def counters(cpus):
     return result
 
 
+def runnable(pid):
+    # The second schedstat field counts runnable time waiting on the run queue.
+    # Snapshot the same threads twice, so a changing worker set is detectable.
+    return {path.parent.name: int(path.read_text().split()[1])
+            for path in Path(f"/proc/{pid}/task").glob("*/schedstat")}
+
+
 @contextmanager
 def receiver(binary, folder, cpu, enabled):
     if not enabled:
@@ -45,30 +54,76 @@ def receiver(binary, folder, cpu, enabled):
         yield ["--collector", str(port)], process_clock(process.pid)
 
 
+@contextmanager
+def driver_process(driver, *arguments):
+    with subprocess.Popen([driver, *map(str, arguments)], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE) as child:
+        try:
+            if child.stdout.readline() != b"READY\n":
+                raise RuntimeError("load client did not complete warmup")
+            yield child
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
+def connect(stack, port):
+    conn = stack.enter_context(socket.create_connection((HOST, port), timeout=5))
+    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    return Client(conn)
+
+
 def trial(binary, collector, folder, width, groups, cpus, mode, *, interval_ns=INTERVAL_NS,
-          timestamps=False, one_group=False):
+          timestamps=False, one_group=False, gap_ns=0, delay_every=0, delay_ns=0, driver=None,
+          profile=False):
     enabled = mode == "export"
     count = width * groups
-    with receiver(collector, folder, cpus[2], enabled) as (options, receiver_clock):
-        with pinned(cpus[0]), application(binary, *options) as (port, process):
-            with pinned(cpus[1]), socket.create_connection((HOST, port), timeout=5) as conn:
-                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                client = Client(conn)
-                client.scrape()
-                packets = PacketTimes(conn) if timestamps else None
-                if packets:
-                    client.connection = packets
+    with ExitStack() as files:
+        options, receiver_clock = files.enter_context(receiver(collector, folder, cpus[2], enabled))
+        marks = files.enter_context((folder / "marks").open("xb")) if profile else None
+        with pinned(cpus[0]), application(binary, *options, stdout=marks) as (port, process):
+            with pinned(cpus[1]), ExitStack() as stack:
+                if driver:
+                    native = stack.enter_context(driver_process(driver, port, groups, width, interval_ns,
+                                                                gap_ns, delay_every, delay_ns))
+                else:
+                    client = connect(stack, port)
+                    client.scrape()
+                    conn = client.connection
+                    packets = PacketTimes(conn) if timestamps else None
+                    if packets:
+                        client.connection = packets
                 server_clock = process_clock(process.pid)
+                actors = {"server": process.pid, "client": native.pid if driver else os.getpid()}
+                waiting = {name: runnable(pid) for name, pid in actors.items()}
                 before = counters(cpus)
                 writes = []
                 sink = time.clock_gettime_ns(receiver_clock) if enabled else 0
                 start = time.clock_gettime_ns(server_clock)
                 wall = time.monotonic_ns()
-                row = measure(client, width, groups=groups, writes=writes, interval_ns=interval_ns,
-                              packets=packets, one_group=one_group)
+                if driver:
+                    native.stdin.write(b"\n")
+                    native.stdin.flush()
+                    if native.stdout.readline() != b"DONE\n":
+                        raise RuntimeError("load client did not complete traffic")
+                    row = {}
+                else:
+                    row = measure(client, width, groups=groups, writes=writes, interval_ns=interval_ns,
+                                  packets=packets, one_group=one_group, gap_ns=gap_ns,
+                                  delay_every=delay_every, delay_ns=delay_ns)
+                    row["writes_ns"] = writes
                 row["traffic_ns"] = time.monotonic_ns() - wall
                 row["traffic_cpu_ns"] = time.clock_gettime_ns(server_clock) - start
-                client.connection = conn
+                for name, pid in actors.items():
+                    first, last = waiting[name], runnable(pid)
+                    if not first or first.keys() != last.keys():
+                        raise ValueError(f"missing or changed {name} threads during traffic")
+                    row[name + "_wait_ns"] = sum(last.values()) - sum(first.values())
+                if driver:
+                    # Scrape on a second connection. The first belongs to nghttp2.
+                    client = connect(stack, port)
+                else:
+                    client.connection = conn
                 counts = accounting(client, "local", count)
                 skipped = int(counts["rattle_export_skipped_total"])
                 if enabled:
@@ -78,16 +133,25 @@ def trial(binary, collector, folder, width, groups, cpus, mode, *, interval_ns=I
                 row["collector_ns"] = time.clock_gettime_ns(receiver_clock) - sink if enabled else 0
                 row["peak_kib"] = peak_kib(process.pid)
                 row["counters"] = {k: v - before[k] for k, v in counters(cpus).items()}
-                row["writes_ns"] = writes
+                if driver:
+                    data, _ = native.communicate(input=b"\n", timeout=30)
+                    if native.returncode:
+                        raise RuntimeError(f"load client exited with {native.returncode}")
+                    samples = json.loads(data)
+                    assert set(samples) == {"latency_ns", "writes_ns", "lag_ns"}
+                    row.update(samples)
+                    row["control_opens"] = 1
                 row["skipped"] = skipped
                 row["settled"] = int(counts["rattle_export_settled_total"])
                 for key in ("rattle_export_failed_total", "rattle_export_deadlines_total",
                             "rattle_http_recorder_full", "rattle_http_server_errors_total"):
                     if counts[key]:
                         raise ValueError((key, counts[key]))
-    spans = [] if timestamps and enabled else None
+    spans = [] if (timestamps or profile) and enabled else None
     row["batches"] = check_delivery(folder, count - skipped, spans=spans) if enabled else {}
-    if spans is not None:
+    if profile:
+        row["marks"] = rpc_times.collect(folder / "marks", row["batches"], spans)
+    if timestamps and enabled:
         row["span_ns"] = [end - start for start, end in spans]
         if one_group and not skipped:
             row["handler_windows_ns"] = packets.handler_windows(spans, width)
@@ -117,14 +181,21 @@ def experiment(args):
     plan = dict(servers=list(binaries), hashes=hashes, groups=args.groups,
                 widths=args.widths, modes=args.modes, cycles=args.cycles, cpus=args.cpus,
                 tick_hz=os.sysconf("SC_CLK_TCK"), interval_ns=args.interval_us * 1000,
-                timestamps=args.timestamps, one_group=args.one_group)
+                timestamps=args.timestamps, one_group=args.one_group, gap_ns=args.min_gap_us * 1000,
+                delay_every=args.delay_every, delay_ns=args.delay_us * 1000)
+    if args.driver:
+        plan["driver_sha256"] = sha256(args.driver.read_bytes()).hexdigest()
+    if args.rpc_times:
+        plan["rpc_times"] = True
     os.environ["GOMAXPROCS"] = "1"
     with args.path.open("x") as output:
         for spec in schedule(plan):
             with tempfile.TemporaryDirectory() as d:
                 row = trial(binaries[spec["name"]], args.collector, Path(d), spec["width"],
                             args.groups, spec["cpus"], spec["mode"], interval_ns=plan["interval_ns"],
-                            timestamps=args.timestamps, one_group=args.one_group)
+                            timestamps=args.timestamps, one_group=args.one_group, gap_ns=plan["gap_ns"],
+                            delay_every=plan["delay_every"], delay_ns=plan["delay_ns"], driver=args.driver,
+                            profile=args.rpc_times)
             row.update(plan=plan, **spec)
             print(json.dumps(row), file=output, flush=True)
 
@@ -225,6 +296,32 @@ def delivery_summary(rows, plan):
                   f" {cpu:12.2f} {sink:13.2f} {matched:8d}   {change}")
 
 
+def pacing_summary(rows, plan):
+    print(f"Minimum gap {plan['gap_ns'] / 1e6:g} ms after flush,"
+          f" delay {plan['delay_ns'] / 1e6:g} ms every {plan['delay_every']} groups")
+    print("Mode   Width Server       Flush gaps <2ms  Due99 ms  Server wait ms  Client wait ms")
+    for mode in plan["modes"]:
+        for width in plan["widths"]:
+            for name in plan["servers"]:
+                runs = [r for r in rows if (r["mode"], r["width"], r["name"]) == (mode, width, name)]
+                short, due = 0, []
+                for r in runs:
+                    flushes = [i * plan["interval_ns"] + lag + r["writes_ns"][i]
+                               for i, lag in enumerate(r["lag_ns"])]
+                    short += sum(b - a < 2_000_000 for a, b in zip(flushes, flushes[1:]))
+                    due.append(percentile([ns + r["lag_ns"][i // width]
+                                           for i, ns in enumerate(r["latency_ns"])]))
+                server, client = [median(r[k + "_wait_ns"] for r in runs) / 1e6
+                                  for k in ("server", "client")]
+                print(f"{mode:6} {width:5d} {name:12} {short:15d} {median(due) / 1e6:9.2f}"
+                      f" {server:15.2f} {client:15.2f}")
+
+
+def validate_pacing(gap, every, delay):
+    if min(gap, every, delay) < 0 or bool(every) != bool(delay):
+        raise ValueError("use a nonnegative minimum gap and specify both delay options together")
+
+
 def summarize(path):
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     if not rows:
@@ -234,10 +331,23 @@ def summarize(path):
     timed = "traffic_ns" in rows[0]  # Historical logs have only CPU times.
     if groups < 1 or plan["interval_ns"] <= 0:
         raise ValueError("invalid pacing")
+    if "gap_ns" in plan:
+        if not timed:
+            raise ValueError("missing wall time")
+        validate_pacing(plan["gap_ns"], plan["delay_every"], plan["delay_ns"])
     for r, spec in zip(rows, schedule(plan), strict=True):
         if any(r[k] != v for k, v in spec.items()):
             raise ValueError("incorrect schedule or CPU assignment")
         count = r["width"] * groups
+        if "marks" in rows[0] or plan.get("rpc_times"):
+            assert r["mode"] == "export" and "marks" in r
+        else:
+            assert "marks" not in r
+        if "driver_sha256" in plan:
+            assert not plan["timestamps"] and not plan["one_group"]
+            assert r["control_opens"] == 1 and r["counters"]["ActiveOpens"] >= 1
+        else:
+            assert "control_opens" not in r
         if (r["plan"] != plan or len(r["latency_ns"]) != count or
                 len(r["lag_ns"]) != groups or len(r["writes_ns"]) != groups):
             raise ValueError("inconsistent measurements")
@@ -246,6 +356,13 @@ def summarize(path):
             assert 0 < r["traffic_ns"] <= r["elapsed_ns"]
             starts = [i * plan["interval_ns"] + lag for i, lag in enumerate(r["lag_ns"])]
             assert min(r["lag_ns"]) >= 0 and min(r["writes_ns"]) >= 0
+            if "gap_ns" in plan:
+                assert min(r["server_wait_ns"], r["client_wait_ns"]) >= 0
+                for i, start in enumerate(starts):
+                    if i:
+                        assert start >= starts[i - 1] + r["writes_ns"][i - 1] + plan["gap_ns"]
+                    if plan["delay_every"] and (i + 1) % plan["delay_every"] == 0:
+                        assert r["lag_ns"][i] >= plan["delay_ns"]
             for i, duration in enumerate(r["latency_ns"]):
                 group = i // r["width"]
                 assert r["writes_ns"][group] <= duration <= r["traffic_ns"] - starts[group]
@@ -296,7 +413,7 @@ def summarize(path):
                 p99, write, lag = [median(percentile(r[k]) for r in runs) / 1e6
                                    for k in ("latency_ns", "writes_ns", "lag_ns")]
                 post = median(map(after_flush, runs)) / 1e6
-                opens = sum(r["counters"]["ActiveOpens"] for r in runs)
+                opens = sum(r["counters"]["ActiveOpens"] - r.get("control_opens", 0) for r in runs)
                 batches = sum(len(r["batches"].get("traces", [])) for r in runs)
                 skipped = sum(r["skipped"] for r in runs)
                 comparison = ""
@@ -311,10 +428,16 @@ def summarize(path):
                       f" {batches:7d} {skipped:5d}{comparison}")
     if timed and "export" in plan["modes"]:
         delivery_summary(rows, plan)
+    if "gap_ns" in plan:
+        pacing_summary(rows, plan)
     if plan.get("timestamps"):
         packet_summary(rows, plan)
     if any("handler_windows_ns" in r for r in rows):
         handler_summary(rows, plan)
+    if "marks" in rows[0]:
+        for w in plan["widths"]:
+            for name in plan["servers"]:
+                rpc_times.summary([r for r in rows if (r["name"], r["width"]) == (name, w)])
 
 
 if __name__ == "__main__":
@@ -322,6 +445,8 @@ if __name__ == "__main__":
     p.add_argument("path", type=Path)
     p.add_argument("--server", action="append", default=[])
     p.add_argument("--collector", default="otelcol")
+    p.add_argument("--driver", type=Path, help="compiled nghttp2 pace client")
+    p.add_argument("--rpc-times", action="store_true", help="require the diagnostic RPC timing patch")
     p.add_argument("--cpus", type=int, nargs=3, default=[5, 3, 4])
     p.add_argument("--widths", type=int, nargs="+", choices=(4, 16, 32), default=[4, 16])
     p.add_argument("--interval-us", type=int, default=INTERVAL_NS // 1000,
@@ -332,12 +457,26 @@ if __name__ == "__main__":
     p.add_argument("--read", action="store_true")
     p.add_argument("--timestamps", action="store_true", help="capture Linux TCP packet timestamps")
     p.add_argument("--one-group", action="store_true", help="finish each group before sending the next")
+    p.add_argument("--min-gap-us", type=int, default=0, help="wait at least this long after the prior flush")
+    p.add_argument("--delay-every", type=int, default=0, help="delay issuance of every Nth group")
+    p.add_argument("--delay-us", type=int, default=0, help="extra release delay on those groups")
     opts = p.parse_args()
     if not __debug__:
         p.error("assertions must be enabled")
     if not opts.read:
-        if len(opts.server) < 2 or min(opts.cycles, opts.groups, opts.interval_us) < 1:
-            p.error("use at least two servers and positive sizes and interval")
+        if opts.driver:
+            opts.driver = opts.driver.resolve()
+            if opts.timestamps or opts.one_group:
+                p.error("packet timestamps and single-group mode require the Python client")
+        try:
+            validate_pacing(opts.min_gap_us, opts.delay_every, opts.delay_us)
+        except ValueError as exc:
+            p.error(str(exc))
+        if opts.rpc_times and opts.modes != ["export"]:
+            p.error("RPC timing requires export mode alone")
+        minimum = 1 if opts.rpc_times else 2
+        if len(opts.server) < minimum or min(opts.cycles, opts.groups, opts.interval_us) < 1:
+            p.error(f"use at least {minimum} server(s) and positive sizes and interval")
         if len(set(opts.cpus)) != 3 or not set(opts.cpus) <= os.sched_getaffinity(0):
             p.error("choose three distinct available CPUs")
         if len(set(opts.modes)) != len(opts.modes) or len(set(opts.widths)) != len(opts.widths):

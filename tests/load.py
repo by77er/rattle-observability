@@ -126,20 +126,31 @@ def peak_kib(pid):
     raise RuntimeError("Linux process high water mark unavailable")
 
 
+def release(index, due, last_flush, gap_ns, delay_every, delay_ns):
+    # Keep the original schedule for lag. Only change when issuance is allowed.
+    if delay_every and (index + 1) % delay_every == 0:
+        due += delay_ns
+    return max(due, last_flush + gap_ns) if index and gap_ns else due
+
+
 def measure(client, width, *, groups=GROUPS, writes=None, interval_ns=INTERVAL_NS,
-            packets=None, one_group=False):
+            packets=None, one_group=False, gap_ns=0, delay_every=0, delay_ns=0):
     # Use the original schedule while earlier replies are pending. If the peer's
     # stream limit is reached, wait for credit and retain the delay in lag_ns.
     origin = time.monotonic_ns()
+    last_flush = origin
     issued = []
     pending = {}
     completed = {}
     while pending or len(issued) < groups:
         limit = client.h2.remote_settings.max_concurrent_streams
+        if width > limit:
+            raise ValueError("group exceeds stream credit")
         if len(issued) < groups and len(pending) + width <= limit and not (one_group and pending):
             due = origin + len(issued) * interval_ns
+            eligible = release(len(issued), due, last_flush, gap_ns, delay_every, delay_ns)
             now = time.monotonic_ns()
-            if now >= due:
+            if now >= eligible:
                 issued.append(now - due)
                 if packets is not None:
                     packets.start_group()
@@ -147,12 +158,14 @@ def measure(client, width, *, groups=GROUPS, writes=None, interval_ns=INTERVAL_N
                     stream = client.request("/", flush=False)
                     pending[stream] = now
                 client.flush()
-                if writes is not None:
-                    writes.append(time.monotonic_ns() - now)
+                if writes is not None or gap_ns:
+                    last_flush = time.monotonic_ns()
+                    if writes is not None:
+                        writes.append(last_flush - now)
                 if packets is not None:
                     packets.sent_group()
                 continue
-            timeout = (due - now) / 1e9
+            timeout = (eligible - now) / 1e9
             if packets is not None:
                 if not packets.readable(timeout):
                     continue

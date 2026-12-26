@@ -27,8 +27,8 @@ def free_port():
 
 
 @contextmanager
-def running(command):
-    process = subprocess.Popen(command)
+def running(command, *, stdout=None):
+    process = subprocess.Popen(command, stdout=stdout)
     try:
         yield process
     finally:
@@ -41,9 +41,9 @@ def running(command):
 
 
 @contextmanager
-def application(binary, *options):
+def application(binary, *options, stdout=None):
     port = free_port()
-    with running([binary, str(port), *options]) as process:
+    with running([binary, str(port), *options], stdout=stdout) as process:
         for _ in range(100):
             if process.poll() is not None:
                 raise RuntimeError(f"server exited with {process.returncode}")
