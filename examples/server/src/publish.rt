@@ -109,10 +109,10 @@ impl Outbox {
             return None;
         };
         let index = buffer.used;
-        if index == CAPACITY {
+        if index >= CAPACITY {
             return None;
         }
-        buffer.used += 1;
+        buffer.used = index + 1;
         buffer.ids[index]
     }
 
@@ -140,14 +140,13 @@ impl Outbox {
         let Some((start, epoch)) = self.anchor else {
             return false;
         };
-        let timestamp = epoch as u128 + end.duration_since(start).as_nanos();
-        if timestamp > u64::MAX as u128 {
+        let Some(timestamp) = timestamp(epoch, end.duration_since(start).as_nanos()) else {
             return false;
-        }
+        };
         let Ok(mut buffer) = self.buffer.try_lock() else {
             return false;
         };
-        let event = Completion { context, route, status, elapsed_us, end_unix_nano: timestamp as u64 };
+        let event = Completion { context, route, status, elapsed_us, end_unix_nano: timestamp };
         buffer.queue.push(event)
     }
 
@@ -169,7 +168,21 @@ impl Outbox {
     }
 }
 
-fn deadline(outcome: &Outcome) -> usize {
+/// The wire timestamp must fit in a u64. Check the available room before adding.
+#[total]
+fn timestamp(epoch: u64, delta: u128) -> Option<u64>
+    ensures fits { epoch + delta < 2 ^ 64 → result ≡ Some (epoch + delta) }
+    ensures overflow { 2 ^ 64 ≤ epoch + delta → result ≡ None }
+{
+    if delta > (u64::MAX - epoch) as u128 {
+        return None;
+    }
+    Some(epoch + delta as u64)
+}
+
+fn deadline(outcome: &Outcome) -> usize
+    ensures { result ≤ 1 }
+{
     match outcome {
         Outcome::Grpc(Code::DeadlineExceeded) => 1,
         _ => 0,

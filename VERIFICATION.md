@@ -1,5 +1,11 @@
 # Verification scope
 
+## Server proof build
+
+The [server target](examples/server/BUILD.bazel) requests a verdict with `proved = True`. Its new obligations are pending a verifier run. Use `bazel build --define checked=off //examples/server:server` to check the server and its dependencies from source. For interactive diagnostics use `bazel run //examples/server:server.dev`. The development target alone cannot establish a verdict.
+
+Once the clock read and recorder lock succeed, [record_terminal](examples/server/src/main.rt) must preserve the optional status and apply the recorder's reference transition. A reset returns no status for export. A completion returns the original status. The helper must terminate without panicking and respect the recorder's effect limit. The [worker](examples/server/src/publish.rt) must admit exactly the Unix timestamps that fit in a 64-bit unsigned integer. The [clock adapter](export/transport/src/lib.rt) makes no promise about wakeup time.
+
 ## Recorder and snapshot
 
 The [recorder](core/src/lib.rt) has a totality mark. Each method has an explicit effect limit. The [reference transition](core/specs/Lib.antt) defines the entire next state in terms of the old counts and a single input. A reset and a completed response contribute to disjoint counts. The duration histogram covers both. The transition freezes on overflow instead of wrapping a counter or making a cumulative bucket disagree with the count.
@@ -18,7 +24,9 @@ The [classifier](export/reply/src/lib.rt) proves how a signed rejection count ma
 
 Two rejections in different signals might refer to the same completion. OTLP does not identify the rejected items. The bound is conservative, and assumes one span, log and metric point per valid input. The mapping between those inputs and the three requests is tested at runtime. The example adds each increment to a machine-word diagnostic counter that can wrap.
 
-The queue and classifier have their own library checks. The [transport](export/src/lib.rt), [mapping](export/src/capture.rt), clock, generated protobuf code and network tests were exercised through unproved builds. The tests use a 256 KiB encoded request limit and 64 KiB reply limit. They cannot establish a whole-process memory bound. There is no automatic retry, persistence, deduplication or graceful flush on exit.
+The [mapping](export/src/capture.rt) now requires the span, log and point counts to stay equal at each append boundary. A valid sampled completion must grow the batch by one. Unsampled inputs, invalid statuses and impossible time intervals must leave it unchanged. The [loop invariant](export/proofs/Invariants.antt) bounds the count by the number of slots visited, so the invalid count can use exact subtraction. Field correspondence, ordering and serialized requests remain integration checks.
+
+The queue and classifier have their own library checks. Earlier network tests used unproved builds. The tests use a 256 KiB encoded request limit and 64 KiB reply limit. They cannot establish a whole-process memory bound. There is no automatic retry, persistence, deduplication or graceful flush on exit.
 
 ## Service and job context
 
@@ -28,11 +36,11 @@ The [child constructor](queue/src/lib.rt) preserves both trace halves and the sa
 
 ## Negative tests
 
-[Eight changes](core/tests/mutations.py) test the boundary. Reusing or losing a stream token should fail ownership checking. Altering a reply, omitting status 500, making a bucket upper bound exclusive, counting a reset as success, hiding overflow or allocating a temporary vector should fail the corresponding proof obligation. Infrastructure, parse and unrelated type errors do not count.
+The [mutation tests](core/tests/mutations.py) first check the unchanged package in an isolated copy. The default suite checks stream ownership, reply preservation, status and bucket boundaries, reset handling, overflow and effects. Use `--context` for child trace propagation, `--server` for a reset returned as a success or a completion counted as a reset, and `--projection` for skipping a valid 503, admitting an invalid status, omitting a log or duplicating a point. Infrastructure, parse and unrelated type errors do not count.
 
 ## Runtime boundaries
 
-- The example HTTP server and wire fixtures use `proved = False`. Build the libraries separately to check their own proofs. Neither the example executable nor the network path has an end-to-end proof.
+- The wire fixtures still use `proved = False`. The server's local contracts leave scheduling, cancellation, transport and peer behavior to integration tests.
 - A token is linear. A driver can still issue two tokens for the same stream. An application can edit the recorder's public fields. The integration must enforce a single owner and use the transition methods.
 - The loopback server demonstrates bodyless application replies, streaming replies with trailers, peer cancellation, disconnects and asynchronous scrapes. The adapter holds a pending guard across suspension. It creates and consumes the linear recorder token inside the guard’s drop routine, so one guard per real stream remains a runtime obligation. Its resource limits rely on the pinned runtime and HTTP/2 implementation. A try-lock failure increments a separate machine-word diagnostic counter, which can wrap. This is a diagnostic example, without multi-worker snapshot aggregation or durability.
 - A successful local send cannot establish peer receipt. The tests do not cover streaming RPC trailers or a deadline racing a reset. The recording example must not be used to infer those outcomes.

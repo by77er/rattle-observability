@@ -1,0 +1,12 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rattle_export.crate.given use capture-impl-Requests-from_batch-given
+from RattleGenerated.Prelude use ◌≤◌
+from native.List use length
+
+-- Each inspected slot adds at most one span, even if it contains no completion.
+abbrev pub capture-impl-Requests-from_batch {𝓁} : capture-impl-Requests-from_batch-given {𝓁, _}
+capture-impl-Requests-from_batch = record {
+  loop-index = λ now. (length now.samples.spans ≤ now.index) × (now.index ≤ now.total);
+}

@@ -55,7 +55,9 @@ pub struct Report {
 impl Report {
     /// The peer can reject the same sample in several signals without identifying it.
     /// Charge up to one failure per original entry, including the locally invalid ones.
-    pub fn failure_bound(self, total: usize, invalid: usize) -> usize {
+    pub fn failure_bound(self, total: usize, invalid: usize) -> usize
+        ensures { result ≤ total }
+    {
         let offered = total.saturating_sub(invalid);
         otlp_reply::failure_bound(
             total,

@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use std::{env, io, println};
 use trace::Incoming;
+ghost { from Rattle.rattle_observability.specs use recorded };
 
 /// One worker owns the recorder. Never hold its guard across formatting, I/O or suspension.
 #[derive(Drop)]
@@ -106,6 +107,27 @@ impl Pending {
     }
 }
 
+/// Apply one local outcome while the recorder is locked. A reset has no status to export.
+fn record_terminal(counts: &mut Responses, status: Option<u16>, elapsed_us: u64) -> Option<u16>
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+    ensures { result ≡ status }
+    ensures reset { status ≡ None → counts.new ≡ recorded counts.old true 0 elapsed_us }
+    ensures completed {
+        (code : ℕ) → status ≡ Some code → counts.new ≡ recorded counts.old false code elapsed_us
+    }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    let stream = Stream::begin();
+    match status {
+        Some(code) => Some(counts.finish(stream, code, elapsed_us)),
+        None => {
+            counts.reset(stream, elapsed_us);
+            None
+        }
+    }
+}
+
 impl Drop for Pending {
     #[partial]
     #[unconfined]
@@ -119,16 +141,12 @@ impl Drop for Pending {
             self.state.missed.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        let stream = Stream::begin();
-        match self.status {
-            Some(status) => {
-                counts.finish(stream, status, elapsed);
-                drop(counts);
-                if let Some(outbox) = &self.state.outbox {
-                    outbox.record(self.trace, self.route, status, elapsed, end);
-                }
+        let completed = record_terminal(&mut counts, self.status, elapsed);
+        drop(counts);
+        if let Some(status) = completed {
+            if let Some(outbox) = &self.state.outbox {
+                outbox.record(self.trace, self.route, status, elapsed, end);
             }
-            None => counts.reset(stream, elapsed),
         }
     }
 }

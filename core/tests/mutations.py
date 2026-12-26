@@ -1,4 +1,4 @@
-"""Check recorder contracts, stream token linearity or child context propagation.
+"""Check recorder, child context, OTLP projection or server contracts.
 
 Run from a checkout with Python 3 and Bazel. Use a temporary copy so no edit
 or interrupted trial can modify the development sources.
@@ -112,8 +112,55 @@ CONTEXT_CASES = [
 ]
 
 
-def check(command, workspace, scratch, cases):
-    source = scratch / "src/lib.rt"
+SERVER_CASES = [
+    Mutation(
+        "export a reset as a successful reply",
+        "counts.reset(stream, elapsed_us);\n            None",
+        "counts.reset(stream, elapsed_us);\n            Some(200)",
+        proof("record_terminal"),
+        "returns",
+    ),
+    Mutation(
+        "charge a completion as a reset",
+        "Some(counts.finish(stream, code, elapsed_us))",
+        "{ counts.reset(stream, elapsed_us); Some(code) }",
+        proof("record_terminal"),
+        "returns",
+    ),
+]
+
+PROJECTION_CASES = [
+    Mutation(
+        "skip a valid 503 across all three signals",
+        "if !context.sampled ||",
+        "if event.status == 503 || !context.sampled ||",
+        proof("capture-impl-Samples-append"),
+        "returns",
+    ),
+    Mutation(
+        "admit an invalid status",
+        "start_time(event.status, event.elapsed_us, event.end_unix_nano)",
+        "start_time(200, event.elapsed_us, event.end_unix_nano)",
+        proof("capture-impl-Samples-append"),
+        "returns",
+    ),
+    Mutation(
+        "omit the log",
+        "self.records.push(item.log());",
+        "",
+        proof("capture-impl-Samples-append"),
+    ),
+    Mutation(
+        "emit the point twice",
+        "self.points.push(item.point(duration));",
+        "self.points.push(item.point(duration));\n        self.points.push(item.point(duration));",
+        proof("capture-impl-Samples-append"),
+    ),
+]
+
+
+def check(command, workspace, scratch, cases, filename):
+    source = scratch / "src" / filename
     original = source.read_text()
     subprocess.run(command, cwd=workspace, check=True)
 
@@ -141,10 +188,20 @@ def check(command, workspace, scratch, cases):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cached-stdlib", action="store_true", help="Trust prechecked dependency artifacts")
-    parser.add_argument("--context", action="store_true", help="Check the queue's child context contract")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--context", action="store_true", help="Check the queue's child context contract")
+    group.add_argument("--server", action="store_true", help="Check the HTTP terminal outcome contract")
+    group.add_argument("--projection", action="store_true", help="Check the OTLP signal counts")
     options = parser.parse_args()
     workspace = Path(__file__).resolve().parents[2]
-    if options.context:
+    filename = "lib.rt"
+    if options.server:
+        package, target, cases = workspace / "examples/server", "server", SERVER_CASES
+        filename = "main.rt"
+    elif options.projection:
+        package, target, cases = workspace / "export", "rattle_export", PROJECTION_CASES
+        filename = "capture.rt"
+    elif options.context:
         package, target, cases = workspace / "queue", "rattle_queue", CONTEXT_CASES
     else:
         package, target, cases = workspace / "core", "rattle_observability", CASES
@@ -154,11 +211,17 @@ def main():
         for name in ("src", "specs", "proofs"):
             if (package / name).exists():
                 shutil.copytree(package / name, scratch / name)
+        if options.projection:
+            # The reply library is private to //export and its tests. Preserve
+            # that relationship in the copy without changing workspace visibility.
+            shutil.copytree(package / "reply", scratch / "reply")
+            for rule in (scratch / "BUILD.bazel", scratch / "reply/BUILD.bazel"):
+                rule.write_text(rule.read_text().replace("//export", f"//{scratch.name}"))
         command = [os.environ.get("BAZEL", "bazel"), "run"]
         if options.cached_stdlib:
             command.extend(["--define", "checked=take"])
         command.append(f"//{scratch.name}:{target}.dev")
-        check(command, workspace, scratch, cases)
+        check(command, workspace, scratch, cases, filename)
 
 
 if __name__ == "__main__":

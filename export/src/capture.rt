@@ -34,31 +34,51 @@ impl Requests {
     }
 
     /// Keep the same event order in all three signals. Never send an empty request here.
-    pub fn from_batch(batch: &Batch) -> Projection {
+    pub fn from_batch(batch: &Batch) -> Projection
+        ensures { result.invalid ≤ batch.now.used }
+    {
         let mut samples = Samples::new();
-        for index in 0..batch.len() {
+        let total = batch.len();
+        for index in 0..total {
             if let Some(event) = batch.get(index) {
                 samples.append(&event);
             }
         }
-        let invalid = batch.len() - samples.traces.spans.len();
+        let invalid = total - samples.spans.len();
         Projection { requests: samples.finish(), invalid }
     }
 }
 
+/// A completion contributes one entry to each signal or none to any of them.
 #[derive(Drop)]
 struct Samples {
-    traces: ScopeSpans,
-    logs: ScopeLogs,
-    durations: Gauge,
+    spans: Vec<Span>,
+    records: Vec<LogRecord>,
+    points: Vec<NumberDataPoint>,
+    ghost paired: { length records ≡ length spans },
+    ghost sampled: { length points ≡ length spans },
 }
 
 impl Samples {
-    fn new() -> Samples {
-        Samples { traces: ScopeSpans::new(), logs: ScopeLogs::new(), durations: Gauge::new() }
+    fn new() -> Samples
+        ensures { length result.spans ≡ 0 }
+    {
+        Samples { spans: Vec::new(), records: Vec::new(), points: Vec::new() }
     }
 
-    fn append(&mut self, event: &Completion) {
+    fn append(&mut self, event: &Completion)
+        ensures kept { length self.old.spans ≤ length self.new.spans }
+        ensures growth { length self.new.spans ≤ length self.old.spans + 1 }
+        ensures accepted {
+            event.now.context.sampled ≡ true → 100 ≤ event.now.status → event.now.status < 600 →
+            event.now.elapsed_us * 1000 < event.now.end_unix_nano →
+                length self.new.spans ≡ length self.old.spans + 1
+        }
+        ensures skipped {
+            event.now.context.sampled ≡ false ⊎ event.now.status < 100 ⊎ 600 ≤ event.now.status ⊎
+            event.now.end_unix_nano ≤ event.now.elapsed_us * 1000 → self.new ≡ self.old
+        }
+    {
         let context = event.context;
         if !context.sampled || context.span_id == 0 || context.span_id == context.parent_span_id {
             return;
@@ -69,6 +89,8 @@ impl Samples {
         let Some(start) = start_time(event.status, event.elapsed_us, event.end_unix_nano) else {
             return;
         };
+        // start_time establishes that elapsed_us * 1000 fits below the u64 end time.
+        let duration = event.elapsed_us as i64;
         let mut trace_id = context.trace_high.to_be_bytes().to_vec();
         trace_id.extend_from_slice(&context.trace_low.to_be_bytes());
         let item = Sample {
@@ -83,32 +105,38 @@ impl Samples {
                 Route::Other => "other",
             },
         };
-        self.traces.spans.push(item.span());
-        self.logs.log_records.push(item.log());
-        self.durations.data_points.push(item.point());
+        self.spans.push(item.span());
+        self.records.push(item.log());
+        self.points.push(item.point(duration));
     }
 
     fn finish(self) -> Option<Requests> {
-        if self.traces.spans.is_empty() {
+        if self.spans.is_empty() {
             return None;
         }
 
+        let mut traces = ScopeSpans::new();
+        traces.spans = self.spans;
         let mut spans = ResourceSpans::new();
         spans.resource = Some(resource());
-        spans.scope_spans.push(self.traces);
+        spans.scope_spans.push(traces);
         let mut trace = ExportTraceServiceRequest::new();
         trace.resource_spans.push(spans);
 
+        let mut scope_logs = ScopeLogs::new();
+        scope_logs.log_records = self.records;
         let mut records = ResourceLogs::new();
         records.resource = Some(resource());
-        records.scope_logs.push(self.logs);
+        records.scope_logs.push(scope_logs);
         let mut logs = ExportLogsServiceRequest::new();
         logs.resource_logs.push(records);
 
+        let mut durations = Gauge::new();
+        durations.data_points = self.points;
         let mut metric = Metric::new();
         metric.name = "rattle.http.sampled.duration".to_string();
         metric.unit = "us".to_string();
-        metric.data_ = Some(Metric_Data::Gauge(self.durations));
+        metric.data_ = Some(Metric_Data::Gauge(durations));
         let mut scope = ScopeMetrics::new();
         scope.metrics.push(metric);
         let mut points = ResourceMetrics::new();
@@ -189,9 +217,7 @@ impl<'a> Sample<'a> {
     }
 
     /// This is a sampled duration, independent of the complete local response histogram.
-    fn point(&self) -> NumberDataPoint {
-        // The checked conversion to nanoseconds bounds elapsed_us below i64::MAX.
-        let duration = self.event.elapsed_us as i64;
+    fn point(&self, duration: i64) -> NumberDataPoint {
         let mut exemplar = Exemplar::new();
         exemplar.trace_id = self.trace_id.clone();
         exemplar.span_id = self.span_id.clone();

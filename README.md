@@ -34,8 +34,11 @@ bazel build //core:rattle_observability //prometheus:rattle_prometheus
 bazel build //queue:rattle_queue //export/reply:otlp_reply
 bazel run //core/tests
 bazel run //examples/correlation
+bazel build --define checked=off //examples/server:server
 bazel run //examples/server -- 9464
 ```
+
+The server now requests a Rattle verdict with `proved = True`. The new proof obligations are pending a successful build. The explicit `checked=off` selects source checking for dependencies. See the [verification notes](VERIFICATION.md#server-proof-build) for the scope of the contracts.
 
 Use an HTTP/2 client with prior knowledge of cleartext HTTP/2. In another terminal, issue two requests and a scrape.
 
@@ -111,6 +114,8 @@ python3 tests/collector.py
 python3 tests/live.py
 python3 core/tests/mutations.py
 python3 core/tests/mutations.py --context
+python3 core/tests/mutations.py --server
+python3 core/tests/mutations.py --projection
 ```
 
 - [HTTP/2 tests](tests/check.py) compare exact application replies with collection enabled and disabled. They also check snapshot isolation, histogram boundaries, an HTTP/2 stream with no receive credit, a canceled scrape and a fresh connection. The fixture is parsed by promtool.
