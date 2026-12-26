@@ -58,6 +58,9 @@ git_override(
     module_name = "rattle_grpc",
     remote = "https://github.com/by77er/rattle-grpc.git",
     commit = "7e45c8bda6535d6007cb26641955e6298ac741aa",
+    # OTLP messages can contain recursive AnyValue fields several levels down.
+    patches = ["//patches:grpc-recursive-messages.patch"],
+    patch_strip = 1,
 )
 bazel_dep(name = "rattle_service", version = "0.2.0", dev_dependency = True)
 git_override(

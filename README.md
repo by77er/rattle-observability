@@ -38,7 +38,7 @@ bazel build --define checked=off //examples/server:server
 bazel run //examples/server -- 9464
 ```
 
-The server now requests a Rattle verdict with `proved = True`. The new proof obligations are pending a successful build. The explicit `checked=off` selects source checking for dependencies. See the [verification notes](VERIFICATION.md#server-proof-build) for the scope of the contracts.
+The server builds with `proved = True`. The explicit `checked=off` rechecks Rattle's libraries from source. The [verification notes](VERIFICATION.md#server-proof-build) describe the successful build with the pinned upstream library cache and the scope of the verdict.
 
 Use an HTTP/2 client with prior knowledge of cleartext HTTP/2. In another terminal, issue two requests and a scrape.
 

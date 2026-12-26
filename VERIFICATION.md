@@ -2,7 +2,9 @@
 
 ## Server proof build
 
-The [server target](examples/server/BUILD.bazel) requests a verdict with `proved = True`. Its new obligations are pending a verifier run. Use `bazel build --define checked=off //examples/server:server` to check the server and its dependencies from source. For interactive diagnostics use `bazel run //examples/server:server.dev`. The development target alone cannot establish a verdict.
+The [server target](examples/server/BUILD.bazel) builds with `proved = True`. On December 26, 2026, `bazel build --jobs=1 --define checked=take //examples/server:server` completed the executable verdict. The published server matched `server.verdict` byte for byte. The build checked the application, generated OTLP bindings and project dependencies locally, trusting the pinned cache for Rattle's logic and standard libraries. It added no application axioms.
+
+Use `bazel build --define checked=off //examples/server:server` to recheck the upstream libraries as well. This run exceeded the available memory on a 10 GB machine while checking the upstream core theorem. For interactive diagnostics use `bazel run //examples/server:server.dev`. The development target alone cannot establish a verdict.
 
 Once the clock read and recorder lock succeed, [record_terminal](examples/server/src/main.rt) must preserve the optional status and apply the recorder's reference transition. A reset returns no status for export. A completion returns the original status. The helper must terminate without panicking and respect the recorder's effect limit. The [worker](examples/server/src/publish.rt) must admit exactly the Unix timestamps that fit in a 64-bit unsigned integer. The [clock adapter](export/transport/src/lib.rt) makes no promise about wakeup time.
 
@@ -26,7 +28,7 @@ Two rejections in different signals might refer to the same completion. OTLP doe
 
 The [mapping](export/src/capture.rt) now requires the span, log and point counts to stay equal at each append boundary. A valid sampled completion must grow the batch by one. Unsampled inputs, invalid statuses and impossible time intervals must leave it unchanged. The [loop invariant](export/proofs/Invariants.antt) bounds the count by the number of slots visited, so the invalid count can use exact subtraction. Field correspondence, ordering and serialized requests remain integration checks.
 
-The queue and classifier have their own library checks. Earlier network tests used unproved builds. The tests use a 256 KiB encoded request limit and 64 KiB reply limit. They cannot establish a whole-process memory bound. There is no automatic retry, persistence, deduplication or graceful flush on exit.
+The queue and classifier have their own library checks. The [OTLP generator](otlp/README.md#recursive-attributes) checks nonpanic and wire-format contracts for recursive attributes. Operations that can traverse those attributes have no general termination guarantee. The tests use a 256 KiB encoded request limit and 64 KiB reply limit. They cannot establish a whole-process memory bound. There is no automatic retry, persistence, deduplication or graceful flush on exit.
 
 ## Service and job context
 
