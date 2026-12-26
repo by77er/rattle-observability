@@ -99,7 +99,65 @@ python3 tests/sessions.py "$out/full.jsonl" --widths 32 --interval-us 10000 \
   --groups 500 --cycles 3 --server current="$out/after" --server candidate="$out/candidate"
 ```
 
-Supply a verified candidate at the indicated path. HTTP/s includes all groups through the last client completion and the time to assemble the timing arrays, including packet timestamp processing when enabled. Matched/s uses the longer time through the final scrape and observation of all three output files. This includes file parsing and up to one polling interval of 50 ms. The benchmark separately verifies unique matching identities after shutdown. CPU per match divides all measured server or Collector CPU by the number of matched completions. Consider this alongside skipped detail, CPU per offered request, actual HTTP rate, and issue lag. High lag can make a paced client submit several groups together.
+Supply a verified candidate at the indicated path. With the Python driver, HTTP/s includes all groups through the last client completion and the time to assemble the timing arrays, including packet timestamp processing when enabled. Matched/s uses the longer time through the final scrape and observation of all three output files. This includes file parsing and up to one polling interval of 50 ms. The benchmark separately verifies unique matching identities after shutdown. CPU per match divides all measured server or Collector CPU by the number of matched completions. Consider this alongside skipped detail, CPU per offered request, actual HTTP rate, and issue lag. High lag can make a paced client submit several groups together.
+
+## Separating export pressure from scheduling
+
+The [pressure study](bench/PRESSURE.md) uses three complementary measurements.
+
+1. [ack_probe.py](ack_probe.py) holds a selected gRPC response while checking the application on another connection. It requires matching trace IDs, logs and metric exemplars, the exact skip count, successful recovery and no replay. The control releases the previous batch before the third burst. The treatment sends the third burst while that response is still pending. `--hold-ms` is a minimum including the application checks. This test establishes the effect of the ordering. The minimum hold does not establish a time threshold.
+2. [sessions.py](sessions.py) can delay every Nth group and impose a minimum gap after each flush. A delayed group becomes eligible at its **original** release plus the delay. A gap applies from the prior flush to the next group's construction. When both apply, the later time wins. This prevents catch-up bursts without rewriting the original schedule. Lag and Due99 include the added wait. A large gap can reduce the achieved rate.
+3. A separate diagnostic build records the elapsed time of each export stage and the local span times for the same batch.
+
+### Running a controlled burst
+
+```sh
+python3 tests/ack_probe.py
+python3 tests/ack_probe.py --signal metrics --hold-ms 15
+python3 tests/ack_probe.py --burst
+```
+
+Pass `--server PATH` to test another binary. The burst option issues 96 requests in one flush, withholding all Collector replies until the application finishes. It verifies that at most 64 events can be admitted with a 32-entry queue and one drained batch. The actual count depends on how soon the worker runs.
+
+### Pacing a longer trial
+
+Both clients support the pacing controls. The optional [C client](bench/pace.c) uses Linux and the libnghttp2 development package with the version 2 submit and memory APIs (tested with 1.64.0). It checks stream credit, response status, body length and resets. Omit `--driver` for the Python client. `--one-group` and `--timestamps` require Python.
+
+```sh
+cc -O2 -Wall -Wextra -Werror tests/bench/pace.c -lnghttp2 -o "$out/pace"
+python3 tests/pacing.py --driver "$out/pace"
+python3 tests/sessions.py "$out/steady.jsonl" --driver "$out/pace" --cpus 5 3 4 \
+  --widths 32 --interval-us 10000 --min-gap-us 4000 --groups 6000 --cycles 2 \
+  --server reader="$out/after" --server guarded="$out/candidate"
+python3 tests/sessions.py "$out/steady.jsonl" --read
+```
+
+To inject a 25 ms delay every twentieth group add `--delay-every 20 --delay-us 25000`. For unrestricted catch-up omit `--min-gap-us`. Always compare actual rates. Interpret the following measures together.
+
+- HTTP p99 covers request construction through decoded completion. Due99 first adds each request's own release lag, then takes p99. Both columns are medians of trial p99s.
+- Short gaps count flush completions less than 2 ms apart. These are userspace measurements and do not imply packet arrival times.
+- Server and client waits are median summed runnable time on the Linux run queue across the same process threads before and after traffic, using `/proc/PID/task/TID/schedstat`. A kernel with disabled accounting may report zero. This differs from guest CPU steal time and time waiting for I/O.
+- The native client completes a warmup scrape before the parent starts its clocks. It reports completion before serializing the arrays and remains alive for the scheduler snapshot. Its traffic clock includes the two parent notifications. The parent opens a separate connection for accounting. The summary subtracts this one TCP open. The server CPU measurement includes this scrape. Python reuses its application connection. Compare server builds within each driver.
+
+### Timing export stages
+
+Apply the [diagnostic patch](bench/rpc-times.patch) only in a disposable worktree of the fresh-connection server. Keep the production checkout unchanged. Use the [same pinned compiler and dependencies](../VERIFICATION.md#reproducing-the-checks) as the main build.
+
+```sh
+git worktree add --detach ../obs-timed HEAD
+(cd ../obs-timed && git apply tests/bench/rpc-times.patch &&
+  bazel build --define checked=take //examples/server:server &&
+  cmp bazel-bin/examples/server/server bazel-bin/examples/server/server.verdict &&
+  cp bazel-bin/examples/server/server.verdict "$out/timed")
+python3 tests/sessions.py "$out/rpc.jsonl" --server reader="$out/timed" --rpc-times \
+  --driver "$out/pace" --cpus 5 3 4 --widths 32 --interval-us 10000 --groups 400 --cycles 3
+```
+
+The patch expands the same three sequential calls as `Exporter::send` and records one line after each batch's final return. Time reads and logging perturb the program. Use a separate unmodified build for performance decisions. With one server label a cycle runs the same server twice. Each trial is a fresh process.
+
+[The reader](rpc_times.py) requires the three signal batches to agree in size and order, with exactly one line per batch. Each `marks` row gives the earliest and latest local span ends, projection start, projection end, connection setup end, and trace, log and metrics return times. These are nanoseconds from the first local end on the server's clock. RPC times include encoding, HTTP/2 work, transport, Collector processing and scheduling. The first RPC can include connection startup work after the socket was established.
+
+Prior export overlap is the positive part of the preceding metrics return minus the current batch's latest local end. The residual interval begins when both are available and ends at projection start. It includes scheduling, queue draining and ID refill. Span ends precede the actual enqueue operation, so overlap is an estimate. A batch whose last event overlaps a previous call need not have lost any detail. Skip totals include failures to acquire a prepared ID. Percentiles of separate stages are not additive.
 
 ## HTTP/2 comparison
 

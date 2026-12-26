@@ -1,0 +1,44 @@
+--- a/examples/server/src/publish.rt
++++ b/examples/server/src/publish.rt
+@@ -5,3 +5,4 @@
+ use rattle_async::{Handle, context};
+-use rattle_export::{Exporter, Outcome, Requests};
++use rattle_export::{Exporter, Outcome, Report, Requests};
++use std::println;
+ use rattle_grpc::Code;
+@@ -225,2 +226,15 @@
+
++// Diagnostic only. Use the span time base and represent any clock error by zero.
++#[partial]
++#[unconfined]
++fn mark(outbox: &Outbox) -> u64 {
++    let Some((start, epoch)) = outbox.anchor else {
++        return 0;
++    };
++    let Ok(now) = Instant::try_now() else {
++        return 0;
++    };
++    timestamp(epoch, now.duration_since(start).as_nanos()).unwrap_or(0)
++}
++
+ fn deadline(outcome: &Outcome) -> usize
+@@ -238,4 +252,6 @@
+ async fn deliver(handle: &Handle, port: u16, batch: Batch, outbox: &Outbox) -> usize {
++    let began = mark(outbox);
+     let total = batch.len();
+     let projection = Requests::from_batch(&batch);
++    let projected = mark(outbox);
+     let Some(messages) = projection.requests else {
+@@ -256,3 +272,11 @@
+
+-    let report = exporter.send(&messages).await;
++    let ready_at = mark(outbox);
++    let trace = exporter.trace(&messages.trace).await;
++    let traced = mark(outbox);
++    let logs = exporter.logs(&messages.logs).await;
++    let logged = mark(outbox);
++    let metrics = exporter.metrics(&messages.metrics).await;
++    let measured = mark(outbox);
++    let report = Report { trace, logs, metrics };
++    println!("RPC {total} {began} {projected} {ready_at} {traced} {logged} {measured}");
+     driver.cancel();
