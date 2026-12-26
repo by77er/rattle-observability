@@ -17,7 +17,7 @@ let report = exporter.send(&requests).await;
 report.failure_bound(total, projection.invalid)
 ```
 
-This example returns an upper bound on completions missing an acknowledgment. The [server worker](../examples/server/src/publish.rt) builds the projection before opening a socket. Empty and entirely invalid batches make no calls. Each remaining batch uses one connection, one trace request, one logs request and one metrics request. A failed RPC does not suppress later attempts. The next batch opens its own connection.
+This example returns an upper bound on completions missing an acknowledgment. The [server worker](../examples/server/src/publish.rt) builds the projection before opening a socket. Empty and entirely invalid batches make no calls. Each remaining batch uses one connection, one trace request, one logs request and one metrics request. A failed RPC does not suppress later attempts. The worker keeps a successful connection available until an empty tick. A nonzero failure bound retires it, including after partial acceptance. Before sending the next batch the worker checks whether the HTTP/2 driver has observed a close. It can connect afresh at that point. A close racing a call can still cost a batch, since even a failed call may have reached the receiver. No batch is replayed.
 
 For an individual response, `Requests::from_completion` runs the same validation and builds the same three requests. Call `Exporter::send` to get a `Report` with independent `trace`, `logs` and `metrics` outcomes. The individual RPC methods remain available.
 

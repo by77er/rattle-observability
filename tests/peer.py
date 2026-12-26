@@ -1,6 +1,7 @@
 """Drive the real exporter against a scripted, loopback-only HTTP/2 peer."""
 
 from contextlib import closing
+import select
 import socket
 import subprocess
 import time
@@ -74,6 +75,13 @@ def respond(h2, stream, action):
 
 
 def serve(connection, actions):
+    assert len(actions) == 3
+    batch, = serve_batches(connection, actions)
+    return batch
+
+
+def receive_requests(connection, actions, *, before_first_ack=None, expect_idle=False, end_after_ack=False):
+    # Unless deliberately interrupted, read through EOF to detect extra RPCs or a leaked driver.
     connection.settimeout(6)
     h2 = H2Connection(config=H2Configuration(client_side=False, header_encoding="ascii"))
     h2.initiate_connection()
@@ -81,6 +89,7 @@ def serve(connection, actions):
     streams = {}
     bodies = {}
     received = []
+    final_reply = None
     deadline = time.monotonic() + 10
     while True:
         if time.monotonic() > deadline:
@@ -94,7 +103,7 @@ def serve(connection, actions):
                 assert index < len(actions), "unexpected extra attempt"
                 headers = dict(event.headers)
                 assert headers[":method"] == "POST"
-                assert headers[":path"] == PATHS[index]
+                assert headers[":path"] == PATHS[index % 3]
                 assert headers["content-type"].startswith("application/grpc")
                 streams[event.stream_id] = index
                 bodies[event.stream_id] = bytearray()
@@ -106,19 +115,41 @@ def serve(connection, actions):
                 body = bodies.pop(stream)
                 assert len(body) >= 5 and body[0] == 0
                 assert int.from_bytes(body[1:5], "big") == len(body) - 5
+                assert streams[stream] == len(received)
                 received.append(bytes(body[5:]))
-                respond(h2, stream, actions[streams[stream]])
+                if len(received) == 3 and before_first_ack:
+                    before_first_ack()
+                action = actions[streams[stream]]
+                if action == "disconnect":
+                    assert len(streams) == len(received) == len(actions)
+                    return received  # The caller closes the socket without acknowledging this RPC.
+                respond(h2, stream, action)
+                if len(received) == len(actions):
+                    final_reply = time.monotonic()
             elif isinstance(event, StreamReset):
                 assert event.stream_id in streams
         outbound = h2.data_to_send()
         if outbound:
             connection.sendall(outbound)
-    assert len(streams) == len(received) == 3
-    return (
-        ExportTraceServiceRequest.FromString(received[0]),
-        ExportLogsServiceRequest.FromString(received[1]),
-        ExportMetricsServiceRequest.FromString(received[2]),
-    )
+            if end_after_ack and final_reply is not None:
+                connection.shutdown(socket.SHUT_WR)
+                end_after_ack = False
+    assert len(streams) == len(received) == len(actions), (len(received), len(actions))
+    if expect_idle:
+        # A successful session stays available until the next idle tick.
+        assert time.monotonic() - final_reply >= 0.075, "closed before idle wait"
+    return received
+
+
+def decode_batch(trace, logs, metrics):
+    return (ExportTraceServiceRequest.FromString(trace), ExportLogsServiceRequest.FromString(logs),
+            ExportMetricsServiceRequest.FromString(metrics))
+
+
+def serve_batches(connection, actions, **options):
+    assert len(actions) in (3, 6)
+    received = receive_requests(connection, actions, **options)
+    return [decode_batch(*received[i:i + 3]) for i in range(0, len(received), 3)]
 
 
 def check(name, actions, expected, code):
@@ -170,7 +201,80 @@ def check_batch(name, actions, failures, events=BATCH, *, deadlines=0):
         print(f"{name} passed, {observed} of {len(events)} counted as failed")
 
 
+def check_session(name, *, final_status=b"", failures=0, peer_eof=False):
+    with pending_batch(BATCH) as (client, sink, _application, started):
+        # Admit the next batch before replying to the first metrics RPC,
+        # so neither reuse nor recovery depends on racing the idle timer.
+        def enqueue():
+            client.wait(client.request("/"), 204)
+
+        accepted = [b"", b"", b""]
+        reconnect = peer_eof or failures > 0
+        connection, _ = sink.accept()
+        with connection:
+            if reconnect:
+                first, = serve_batches(connection, [b"", b"", final_status], before_first_ack=enqueue,
+                                       end_after_ack=peer_eof)
+            else:
+                first, second = serve_batches(connection, accepted * 2, before_first_ack=enqueue,
+                                              expect_idle=True)
+        if reconnect:
+            connection, _ = sink.accept()
+            with connection:
+                second, = serve_batches(connection, accepted, expect_idle=True)
+
+        traces, spans = set(), set()
+        for messages, expected in [(first, BATCH), (second, [("/", 204)])]:
+            check_capture(messages, expected, started, time.time_ns())
+            for span in messages[0].resource_spans[0].scope_spans[0].spans:
+                assert span.trace_id not in traces and span.span_id not in spans
+                traces.add(span.trace_id)
+                spans.add(span.span_id)
+        assert not select.select([sink], [], [], 0.2)[0], "unexpected extra connection"
+        counts = samples(client.scrape())
+        # pending_batch deliberately failed one earlier single-event export.
+        assert counts["rattle_http_responses_total"] == len(BATCH) + 2
+        assert counts["rattle_export_settled_total"] == len(BATCH) + 2
+        assert counts["rattle_export_failed_total"] == 1 + failures
+        assert counts["rattle_export_skipped_total"] == counts["rattle_export_deadlines_total"] == 0
+        print(f"{name} passed")
+
+
+def check_interrupted_reuse():
+    with pending_batch(BATCH) as (client, sink, _application, started):
+        def enqueue():
+            client.wait(client.request("/"), 204)
+
+        connection, _ = sink.accept()
+        with connection:
+            raw = receive_requests(connection, [b"", b"", b"", "disconnect"], before_first_ack=enqueue)
+        check_capture(decode_batch(*raw[:3]), BATCH, started, time.time_ns())
+        interrupted = ExportTraceServiceRequest.FromString(raw[3])
+        span, = interrupted.resource_spans[0].scope_spans[0].spans
+        assert span.name == "/"
+
+        # A replay would change the next batch's route, size or accounting.
+        following = time.time_ns()
+        client.wait(client.request("/fail"), 503)
+        connection, _ = sink.accept()
+        with connection:
+            messages = serve(connection, [b"", b"", b""])
+        check_capture(messages, [("/fail", 503)], following, time.time_ns())
+        assert messages[0].resource_spans[0].scope_spans[0].spans[0].trace_id != span.trace_id
+        counts = samples(client.scrape())
+        assert counts["rattle_export_settled_total"] == len(BATCH) + 3
+        assert counts["rattle_export_failed_total"] == 2  # Setup failure and the unacknowledged batch.
+        assert counts["rattle_export_skipped_total"] == counts["rattle_export_deadlines_total"] == 0
+        assert not select.select([sink], [], [], 0.2)[0], "unexpected replay"
+        print("Interrupted session charged once without replay")
+
+
 def main():
+    check_session("Session reuse and idle close")
+    check_session("Reconnect after peer EOF", peer_eof=True)
+    check_session("Reconnect after failed RPC", final_status=14, failures=len(BATCH))
+    check_session("Reconnect after partial acceptance", final_status=partial(2, 1), failures=1)
+    check_interrupted_reuse()
     check("warning and empty partial success",
           [partial(0, 0), partial(1, 0, ""), b""],
           ["trace warning", "logs ok", "metrics ok"], 0)

@@ -129,7 +129,7 @@ SERVER_CASES = [
     ),
 ]
 
-WAKE_CASES = [
+WORKER_CASES = [
     Mutation(
         "wait on a full queue",
         "queued >= CAPACITY && failures == 0",
@@ -149,6 +149,27 @@ WAKE_CASES = [
         "queued >= CAPACITY && failures == 0",
         "queued >= CAPACITY",
         proof("publish-ready"),
+        "returns",
+    ),
+    Mutation(
+        "reuse a failed session",
+        "failures == 0 && !closed",
+        "!closed",
+        proof("publish-reusable"),
+        "returns",
+    ),
+    Mutation(
+        "reuse a closed session",
+        "failures == 0 && !closed",
+        "failures == 0",
+        proof("publish-reusable"),
+        "returns",
+    ),
+    Mutation(
+        "discard a healthy session",
+        "failures == 0 && !closed",
+        "false",
+        proof("publish-reusable"),
         "returns",
     ),
 ]
@@ -215,7 +236,7 @@ def main():
     parser.add_argument("--cached-stdlib", action="store_true", help="Trust prechecked dependency artifacts")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--context", action="store_true", help="Check the queue's child context contract")
-    group.add_argument("--server", action="store_true", help="Check HTTP outcomes and export pacing")
+    group.add_argument("--server", action="store_true", help="Check HTTP outcomes, export pacing and session reuse")
     group.add_argument("--projection", action="store_true", help="Check the OTLP signal counts")
     options = parser.parse_args()
     workspace = Path(__file__).resolve().parents[2]
@@ -248,7 +269,7 @@ def main():
         command.append(f"//{scratch.name}:{target}.dev")
         check(command, workspace, scratch, cases, filename)
         if options.server:
-            check(command, workspace, scratch, WAKE_CASES, "publish.rt")
+            check(command, workspace, scratch, WORKER_CASES, "publish.rt")
 
 
 if __name__ == "__main__":

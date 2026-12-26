@@ -112,8 +112,8 @@ def pending_batch(events):
 
 
 def forward_batch(sink, port):
-    # Forward the next session unchanged to the real Collector. A batch
-    # occupies one connection, which the worker closes after the third RPC.
+    # Forward one session unchanged. With no more traffic after this batch,
+    # the worker closes it on the next empty tick.
     incoming, _ = sink.accept()
     with incoming, socket.create_connection((HOST, port), timeout=5) as collector:
         peers = {incoming: collector, collector: incoming}

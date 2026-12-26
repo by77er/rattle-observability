@@ -1,6 +1,6 @@
 # Observability server benchmarks
 
-These measurements compare the [verified baseline](https://github.com/by77er/rattle-observability/commit/75c73458b283e261292238794c15fae66151504e) with the optimized server in this revision. Both have `proved = True`. The optimized version enables whole-program O3 and lets a full export queue wake its single worker. See the [commands and workload](../LOAD.md#http2-comparison) and [verification scope](../../VERIFICATION.md).
+These measurements compare the [verified baseline](https://github.com/by77er/rattle-observability/commit/75c73458b283e261292238794c15fae66151504e) with the [optimized server](https://github.com/by77er/rattle-observability/commit/45a93df299532d0c3f2679a5444ac645094cc2c1) before connection reuse. Both have `proved = True`. The optimized version enables whole-program O3 and lets a full export queue wake its single worker. See the [commands and workload](https://github.com/by77er/rattle-observability/blob/45a93df299532d0c3f2679a5444ac645094cc2c1/tests/LOAD.md#http2-comparison) and [verification scope](../../VERIFICATION.md).
 
 At 640 offered requests/s, the healthy Collector received matching signals for 99.8% of optimized requests and 50.2% of baseline requests. This used 251 batches versus 127. In the longer HTTP/2 comparison, the optimized server used about 15% less CPU per request at both tested levels of concurrency. The direction of the p99 change varied across experiments.
 
@@ -41,7 +41,7 @@ Go uses [net/http and the Prometheus client](go/main.go). Its transport, schedul
 
 ## Longer repeat with local metrics
 
-The initial 64-stream median p99 rose from 1,066 to 1,334.5 µs even as throughput improved. To check this, a separate run used two Rattle binaries, 12 paired trials per window and 100,000 requests per trial. It added 4,800,000 timed requests. To reproduce it, use the [comparison command](../LOAD.md#http2-comparison) with a fresh path, omit the Go server, and replace the final options with `--windows 16 64 --cycles 6 --requests 100000`.
+The initial 64-stream median p99 rose from 1,066 to 1,334.5 µs even as throughput improved. To check this, a separate run used two Rattle binaries, 12 paired trials per window and 100,000 requests per trial. It added 4,800,000 timed requests. To reproduce it, use the [comparison command](https://github.com/by77er/rattle-observability/blob/45a93df299532d0c3f2679a5444ac645094cc2c1/tests/LOAD.md#http2-comparison) with a fresh path, omit the Go server, and replace the final options with `--windows 16 64 --cycles 6 --requests 100000`.
 
 | Max streams | Server | Median requests/s | Median p99 µs | Server µs CPU/request | Peak KiB |
 |---:|---|---:|---:|---:|---:|
