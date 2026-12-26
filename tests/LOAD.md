@@ -33,6 +33,31 @@ The Collector can write an OTLP message before the gRPC client reads the final s
 
 The connection timeout remains 500 ms. Increasing the per-call deadline allows more time for the last status, but an unresponsive peer can occupy the only exporter for three sequential one-second waits. The queue stays bounded during this time and can skip detail. No application handler awaits an export.
 
+## Export transport comparison
+
+[sessions.py](sessions.py) compares two or more built servers with settlement counters. Use three distinct available guest CPUs. For an initial comparison with the server before the [reader change](bench/TRANSPORT.md), build a copy in a sibling worktree. As with the HTTP/2 comparison below, these commands use the pinned upstream cache.
+
+```sh
+out=$(mktemp -d)
+git worktree add --detach ../obs-before-reader 251d3aa1bdd0665820da00d91a8e7dd24a8f533a
+(cd ../obs-before-reader && bazel build --jobs=1 --define checked=take //examples/server:server &&
+  cp bazel-bin/examples/server/server.verdict "$out/before")
+bazel build --jobs=1 --define checked=take //examples/server:server
+cp bazel-bin/examples/server/server.verdict "$out/after"
+bazel run --define checked=take //tests/wakers:wakers
+python3 tests/waiting.py --server "$out/after"
+python3 tests/sessions.py "$out/export.jsonl" --cpus 5 3 4 --widths 16 4 --cycles 3 --groups 120 \
+  --server main="$out/before" --server fixed="$out/after"
+python3 tests/sessions.py "$out/export.jsonl" --read
+```
+
+Each cycle balances server order. Each block holds CPU assignments fixed across variants, then rotates the server, client and Collector roles. The Collector uses `GOMAXPROCS=1`. Add `--modes local export` to check local recording separately. To measure noise, give the same executable two distinct names. Raw rows record each binary's SHA-256. Keep all runs, including those with high scheduling delays.
+
+- CPU and sink columns show median process CPU per offered request. They include the final scrapes and drain through observed settlement and file delivery. `traffic_cpu_ns` stops when the last HTTP response arrives. Sink CPU is zero in local mode.
+- The p99 columns show medians of trial percentiles. Write includes request construction and flush. Post measures from that group's flush through response decoding, subtracting the corresponding write duration from each sample before computing the percentile. It includes client scheduling. Lag measures the delay in starting each group.
+- Opens, trace batches and skipped details are totals. TCP counters cover the entire network namespace. Use a quiet namespace and compare opens with batch counts and local controls. CPU steal ticks from `/proc/stat` apply to each guest CPU, including unrelated tasks.
+- Changes are medians of within-block percentage differences from the first named binary. Parentheses count pairs with a lower value. Replaying the log checks the schedule, CPU assignments, lengths and batch totals. The live run also checks HTTP responses, recorder diagnostics and the three sets of received identities.
+
 ## HTTP/2 comparison
 
 [compare.py](compare.py) runs a closed-loop comparison of successful bodyless requests with [h2load](https://nghttp2.org/documentation/h2load.1.html). It uses the same Python environment as the integration tests. The optional [Go fixture](bench/go/main.go) uses unencrypted HTTP/2 in `net/http` with the official Prometheus client. Install nghttp2's h2load and the Go toolchain in [go.mod](bench/go/go.mod). Choose two distinct CPUs allowed by `os.sched_getaffinity(0)`.

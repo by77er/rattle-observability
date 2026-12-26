@@ -123,16 +123,16 @@ def peak_kib(pid):
     raise RuntimeError("Linux process high water mark unavailable")
 
 
-def measure(client, width):
+def measure(client, width, *, groups=GROUPS, writes=None):
     # Use the original schedule while earlier replies are pending. If the peer's
     # stream limit is reached, wait for credit and retain the delay in lag_ns.
     origin = time.monotonic_ns()
     issued = []
     pending = {}
     completed = {}
-    while pending or len(issued) < GROUPS:
+    while pending or len(issued) < groups:
         limit = client.h2.remote_settings.max_concurrent_streams
-        if len(issued) < GROUPS and len(pending) + width <= limit:
+        if len(issued) < groups and len(pending) + width <= limit:
             due = origin + len(issued) * INTERVAL_NS
             now = time.monotonic_ns()
             if now >= due:
@@ -141,6 +141,8 @@ def measure(client, width):
                     stream = client.request("/", flush=False)
                     pending[stream] = now
                 client.flush()
+                if writes is not None:
+                    writes.append(time.monotonic_ns() - now)
                 continue
             if not select.select([client.connection], [], [], (due - now) / 1e9)[0]:
                 continue

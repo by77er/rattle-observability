@@ -104,12 +104,14 @@ bazel run //queue/tests
 bazel build //scope:job_scope //trace:rattle_trace
 bazel run //trace/tests
 bazel run //export/tests
+bazel run //tests/wakers:wakers
 python3 tests/check.py
 python3 tests/lifecycle.py
 python3 tests/contexts.py
 python3 tests/prometheus.py
 python3 tests/wire.py
 python3 tests/peer.py
+python3 tests/waiting.py
 python3 tests/collector.py
 python3 tests/live.py
 python3 core/tests/mutations.py
@@ -122,6 +124,7 @@ python3 core/tests/mutations.py --projection
 - [Prometheus integration](tests/prometheus.py) starts disposable loopback processes. A temporary TLS relay negotiates only `h2` and passes the bytes unchanged to Rattle. The test checks actual samples through the Prometheus query API. No permanent certificates, configuration or data directory are needed.
 - [Streaming checks](tests/lifecycle.py) hold streams open, finish them out of order, reset one and disconnect another.
 - [Scripted peer tests](tests/peer.py) exercise partial success, warnings, malformed counts, remote errors, an oversized reply, missing status and a stalled RPC on a shared HTTP/2 connection.
+- The [reader test](tests/wakers/src/main.rt) counts notifications when a task polls twice, changes or loses its connection. The [idle CPU test](tests/waiting.py) pauses an export before response headers and partway through a body, then checks all three signals.
 - [Collector checks](tests/collector.py) decode a known fixture after ingestion. The [live test](tests/live.py) checks recovery after a dropped connection, correlation across a four-event batch, privacy, timestamps and queue pressure against an unresponsive sink.
 - [Mutation tests](core/tests/mutations.py) require each deliberate defect to fail with its expected diagnostic.
 
@@ -132,6 +135,8 @@ For a local timing check run `python3 tests/overhead.py results.jsonl` with a ne
 For a head-to-head HTTP/2 comparison, [run the benchmark](tests/LOAD.md#http2-comparison) against the verified baseline and Go with Prometheus. The [results](tests/bench/RESULTS.md) include throughput, client latency, CPU and delivery under queue pressure.
 
 For a paced experiment run `python3 tests/load.py load.jsonl` on Linux with `otelcol` on PATH. This compares disabled recording, local recording, live export and a stalled receiver. Add `--reference /path/to/earlier/server` to include a second exporter and `--width 16` to increase offered traffic from 160 to 640 requests per second. See the [measurement notes](tests/LOAD.md) before interpreting results.
+
+The [transport measurements](tests/bench/TRANSPORT.md) examine why waiting for a Collector could occupy an entire CPU and whether keeping a connection across batches helps. The example still opens one connection per batch.
 
 ## Versioning
 
