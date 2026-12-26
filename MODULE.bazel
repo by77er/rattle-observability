@@ -15,8 +15,11 @@ git_override(
     module_name = "rattle_h2",
     remote = "https://github.com/by77er/rattle-h2.git",
     commit = "561d71ad7a6db7a5c953bd5c53648fc65e52a685",
-    # Replace a pending reader without repeatedly scheduling the same task.
-    patches = ["//patches:h2-reader-wake.patch"],
+    # Avoid reader self-wakes and check whether new client streams are still allowed.
+    patches = [
+        "//patches:h2-reader-wake.patch",
+        "//patches:h2-new-streams.patch",
+    ],
     patch_strip = 1,
 )
 

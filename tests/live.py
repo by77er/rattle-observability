@@ -75,6 +75,17 @@ def wait_for_failure(client):
         time.sleep(0.05)
 
 
+def submit_batch(client, events):
+    pending = []
+    for route, status in events:
+        path = f"/private?token={PRIVATE}" if route == "other" else route
+        pending.append((client.request(path, flush=False), route, status))
+    client.flush()
+    for stream, route, status in pending:
+        body = client.wait(stream, status)
+        assert body == (b"first\nlast\n" if route == "/stream" else b"")
+
+
 @contextmanager
 def pending_batch(events):
     # Keep the only exporter occupied with an earlier request while filling
@@ -90,14 +101,7 @@ def pending_batch(events):
                 first, _ = sink.accept()
                 with first:
                     started = time.time_ns()
-                    pending = []
-                    for route, status in events:
-                        path = f"/private?token={PRIVATE}" if route == "other" else route
-                        pending.append((client.request(path, flush=False), route, status))
-                    client.flush()
-                    for stream, route, status in pending:
-                        body = client.wait(stream, status)
-                        assert body == (b"first\nlast\n" if route == "/stream" else b"")
+                    submit_batch(client, events)
                     expect_counts(client, 1 + len(events), 0)
                     closing = time.monotonic()
                 # Closing the first attempt must consume only its own observation.
@@ -112,8 +116,7 @@ def pending_batch(events):
 
 
 def forward_batch(sink, port):
-    # Forward the next session unchanged to the real Collector. A batch
-    # occupies one connection, which the worker closes after the third RPC.
+    # Forward one partial batch. The worker closes it after the third RPC.
     incoming, _ = sink.accept()
     with incoming, socket.create_connection((HOST, port), timeout=5) as collector:
         peers = {incoming: collector, collector: incoming}

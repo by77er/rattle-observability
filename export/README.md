@@ -17,7 +17,7 @@ let report = exporter.send(&requests).await;
 report.failure_bound(total, projection.invalid)
 ```
 
-This example returns an upper bound on completions missing an acknowledgment. The [server worker](../examples/server/src/publish.rt) builds the projection before opening a socket. Empty and entirely invalid batches make no calls. Each remaining batch uses one connection, one trace request, one logs request and one metrics request. A failed RPC does not suppress later attempts. The next batch opens its own connection.
+This example returns an upper bound on completions missing an acknowledgment. The [server worker](../examples/server/src/publish.rt) builds the projection before opening a socket. Empty and entirely invalid batches make no calls. Each remaining batch uses one connection, one trace request, one logs request and one metrics request. The example worker may share a healthy connection between consecutive full batches. After a partial batch, failure, observed close or idle tick it discards the session. A failed RPC does not suppress later signals for that batch. Following a failure, the next batch opens its own connection.
 
 For an individual response, `Requests::from_completion` runs the same validation and builds the same three requests. Call `Exporter::send` to get a `Report` with independent `trace`, `logs` and `metrics` outcomes. The individual RPC methods remain available.
 

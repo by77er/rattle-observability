@@ -2,7 +2,7 @@
 //! The background task supplies fresh IDs and owns all network and encoding work.
 
 use export_transport::{Clock, Socket};
-use rattle_async::{Handle, context};
+use rattle_async::{AnyHandle, Handle, context};
 use rattle_export::{Exporter, Outcome, Requests};
 use rattle_grpc::Code;
 use rattle_grpc::client::Channel;
@@ -232,47 +232,106 @@ fn deadline(outcome: &Outcome) -> usize
     }
 }
 
-/// A batch shares one connection and at most three unary RPCs. Never replay a partial success.
+/// One worker owns the channel and the task driving its socket.
+struct Session {
+    requests: client::Requests,
+    exporter: Exporter<Clock>,
+    driver: AnyHandle<Result<(), rattle_h2::Error>>,
+}
+
+impl Drop for Session {
+    #[partial]
+    #[unconfined]
+    fn drop(&mut self) {
+        // Dropping an AnyHandle alone would detach the driver.
+        self.driver.cancel();
+    }
+}
+
+/// Only consecutive full batches share a session. A rejection, even of
+/// one item, or a closed peer ends the run.
+fn reusable(count: usize, failures: usize, closed: bool) -> bool
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+    ensures healthy { count ≡ 32 → failures ≡ 0 → closed ≡ false → result ≡ true }
+    ensures sparse { count < 32 → result ≡ false }
+    ensures excess { 32 < count → result ≡ false }
+    ensures failed { 0 < failures → result ≡ false }
+    ensures closed_peer { closed ≡ true → result ≡ false }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    count == CAPACITY && failures == 0 && !closed
+}
+
 #[partial]
 #[unconfined]
-async fn deliver(handle: &Handle, port: u16, batch: Batch, outbox: &Outbox) -> usize {
-    let total = batch.len();
-    let projection = Requests::from_batch(&batch);
-    let Some(messages) = projection.requests else {
-        return total;
-    };
+async fn acquire(handle: &Handle, port: u16, count: usize, previous: Option<Session>) -> Option<Session> {
+    if let Some(session) = previous {
+        // A saved session already passed the previous batch's failure check.
+        // Check this batch's size and recheck the peer after the wait.
+        if reusable(count, 0, !session.requests.accepts_new_streams()) {
+            return Some(session);
+        }
+    }
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let connect_timeout = Duration::from_millis(500);
     let Ok(Ok(stream)) = handle.timeout(connect_timeout, handle.connect(address)).await else {
-        return total;
+        return None;
     };
 
     // The peer may wait for the rest of a small RPC before answering.
     let _ = stream.get().set_nodelay(true);
     let (requests, connection) = client::connect(Socket(stream));
-    let driver = handle.spawn(connection.run());
-    let channel = Channel::new(requests, Clock(handle.clone()), std::format!("127.0.0.1:{port}"));
+    let driver = handle.spawn_any(connection.run());
+    let channel = Channel::new(requests.clone(), Clock(handle.clone()), std::format!("127.0.0.1:{port}"));
     let exporter = Exporter::new(channel, Duration::from_secs(1));
 
-    let report = exporter.send(&messages).await;
-    driver.cancel();
+    Some(Session { requests, exporter, driver })
+}
+
+/// An observed close before sending allows a fresh connection. A close during
+/// any RPC has ambiguous delivery, so charge the failure and never retry.
+#[partial]
+#[unconfined]
+async fn deliver(
+    handle: &Handle,
+    port: u16,
+    batch: Batch,
+    outbox: &Outbox,
+    previous: Option<Session>,
+) -> (usize, Option<Session>) {
+    let total = batch.len();
+    let projection = Requests::from_batch(&batch);
+    let Some(messages) = projection.requests else {
+        return (total, None);
+    };
+    let Some(session) = acquire(handle, port, total, previous).await else {
+        return (total, None);
+    };
+    let report = session.exporter.send(&messages).await;
     let deadlines = deadline(&report.trace) + deadline(&report.logs) + deadline(&report.metrics);
     outbox.deadlines.fetch_add(deadlines, Ordering::Relaxed);
-    report.failure_bound(total, projection.invalid)
+    let failures = report.failure_bound(total, projection.invalid);
+    let next = if reusable(total, failures, !session.requests.accepts_new_streams()) { Some(session) } else { None };
+    (failures, next)
 }
 
 #[partial]
 #[unconfined]
 async fn publish(handle: Handle, port: u16, outbox: Arc<Outbox>) {
     let mut previous_failures = 0;
+    let mut session = None;
     loop {
         let wait = poll_fn(|cx| outbox.poll_batch(cx.waker(), previous_failures));
         let _ = handle.timeout(Duration::from_millis(100), wait).await;
         previous_failures = 0;
+        // An empty tick releases the idle connection, even if IDs were refilled.
+        let previous = session.take();
         if let Some(batch) = outbox.take_batch() {
             let total = batch.len();
             if total > 0 {
-                let failures = deliver(&handle, port, batch, &outbox).await;
+                let (failures, next) = deliver(&handle, port, batch, &outbox, previous).await;
+                session = next;
                 outbox.failed.fetch_add(failures, Ordering::Relaxed);
                 outbox.settled.fetch_add(total, Ordering::Release);
                 previous_failures = failures;

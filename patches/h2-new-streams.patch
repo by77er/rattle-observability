@@ -1,0 +1,33 @@
+diff --git a/server/src/mailbox.rt b/server/src/mailbox.rt
+--- a/server/src/mailbox.rt
++++ b/server/src/mailbox.rt
+@@ -360,2 +360,15 @@
++    /// Whether new streams are still allowed, disregarding temporary limits.
++    /// A GOAWAY can rule them out while previous streams are still open.
++    #[total]
++    #[never_panics]
++    pub(crate) fn accepts_new_streams(&self) -> bool
++        ensures {
++            result ≡ true → (self.now.is_over ≡ false) × (self.now.core.is_client ≡ true)
++                × (self.now.core.leaving ≡ false) × (self.now.core.failed ≡ None)
++        }
++    {
++        !self.is_over && self.core.takes_requests()
++    }
++
+     /// Whether another request can be sent now.
+     #[total]
+diff --git a/server/src/client.rt b/server/src/client.rt
+--- a/server/src/client.rt
++++ b/server/src/client.rt
+@@ -124,2 +124,10 @@
++    /// Whether the connection still admits new streams, possibly after waiting
++    /// for capacity. This snapshot does not reserve a stream.
++    #[partial]
++    #[unconfined]
++    pub fn accepts_new_streams(&self) -> bool {
++        with(&self.door.state, |state, _| total_if { ⊤ } panics_only_if { ⊥ } { state.accepts_new_streams() })
++    }
++
+     fn open(&self) -> Opening {
+         Opening { door: self.door.clone(), ticket: None }

@@ -1,4 +1,5 @@
 exports_files([
     "grpc-recursive-messages.patch",
     "h2-reader-wake.patch",
+    "h2-new-streams.patch",
 ])
